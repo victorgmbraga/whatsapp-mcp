@@ -8,7 +8,7 @@ import (
 )
 
 func TestServingHTTPWithoutATokenIsRefused(t *testing.T) {
-	cs, _, _ := session(t, false)
+	cs, _ := session(t)
 	_ = cs
 
 	for _, token := range []string{"", "   "} {

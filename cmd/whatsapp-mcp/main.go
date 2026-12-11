@@ -3,7 +3,9 @@
 //
 // One binary. It links to WhatsApp as a companion device, keeps a local
 // searchable copy of your history, and serves that history to an AI agent over
-// MCP. Nothing is uploaded anywhere. Messages reach a model only when the agent
+// MCP. It only reads: there is no code path that sends a message.
+//
+// Nothing is uploaded anywhere. Messages reach a model only when the agent
 // calls a tool, and only the results of that call.
 package main
 
@@ -21,19 +23,16 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/thenavidm/whatsapp-mcp/internal/agent"
 	"github.com/thenavidm/whatsapp-mcp/internal/mcpserver"
-	"github.com/thenavidm/whatsapp-mcp/internal/safety"
 	"github.com/thenavidm/whatsapp-mcp/internal/store"
 	"github.com/thenavidm/whatsapp-mcp/internal/transcribe"
-	"github.com/thenavidm/whatsapp-mcp/internal/voice"
 	"github.com/thenavidm/whatsapp-mcp/internal/wa"
 )
 
 // version is overridden at release time with -ldflags.
 var version = "dev"
 
-const usage = `whatsapp-mcp - a WhatsApp MCP server for AI agents
+const usage = `whatsapp-mcp - a read-only WhatsApp MCP server for AI agents
 
 Usage:
   whatsapp-mcp [flags]          Link if needed, then serve MCP over stdio
@@ -43,16 +42,6 @@ Usage:
 Flags:
   --data-dir PATH     Where the session and message database live
                       (default: ~/.whatsapp-mcp)
-  --allow-send        Permit sending messages. Off by default, so a default
-                      install can only read
-  --send-to JIDS      Comma separated chat ids that may receive messages.
-                      Any chat is allowed if this is not set
-  --rate-limit N      Maximum sends per minute (default 10)
-  --send-dir DIRS     Comma separated directories send_file and
-                      send_voice_note may read from (default: the outbox
-                      folder in the data directory). Files anywhere else,
-                      and the session and history in the data directory,
-                      are refused
   --debug             Verbose WhatsApp protocol logging on stderr
   --device-name NAME  What shows under Linked Devices on your phone.
                       Default "WhatsApp MCP". Only applied when pairing, so
@@ -82,26 +71,7 @@ Transcription (optional, off by default):
 
   local uses a whisper binary on your PATH and sends nothing anywhere.
 
-Voice notes (optional, off by default):
-  --voice elevenlabs  Speak replies in your own voice and send them as real
-                      WhatsApp voice notes
-  --voice-id ID       Which voice, overriding ELEVENLABS_VOICE_ID
-
-  Reads ELEVENLABS_API_KEY and ELEVENLABS_VOICE_ID from the environment.
-
-Auto-reply (optional, off by default):
-  --agent-chat JID    The ONE chat an assistant answers by itself
-  --agent-command CMD Command run for each message. The text arrives on stdin
-                      and whatever it prints is sent back as the reply
-  --agent-args ARGS   Arguments for that command
-  --agent-dir PATH    Working directory for that command
-
-  Example, turning a chat into a conversation with Claude Code:
-    --agent-chat 4477123456@s.whatsapp.net --agent-command claude --agent-args "-p"
-
-  Whoever can message that chat can run that command on this machine. Point it
-  at a chat you control, and nothing else. Groups are refused, because every
-  member of a group could run it.
+This server cannot send messages. There is no flag to turn that on.
 
 Everything is written to stderr. Stdout carries the MCP protocol and must stay
 clean, so never redirect stderr into stdout.
@@ -127,10 +97,6 @@ func run() error {
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 
 	dataDir := fs.String("data-dir", defaultDir, "where session and history live")
-	allowSend := fs.Bool("allow-send", false, "permit sending messages")
-	sendTo := fs.String("send-to", "", "comma separated chat ids allowed to receive")
-	rateLimit := fs.Int("rate-limit", 10, "maximum sends per minute")
-	sendDir := fs.String("send-dir", "", "comma separated directories files may be sent from")
 	debug := fs.Bool("debug", false, "verbose protocol logging")
 	deviceName := fs.String("device-name", "WhatsApp MCP", "name shown under Linked Devices on your phone")
 	httpAddr := fs.String("http", "", "serve MCP over HTTP at this address instead of stdio")
@@ -139,17 +105,14 @@ func run() error {
 	sttProvider := fs.String("transcribe", "", "local, groq, openai or elevenlabs")
 	sttModel := fs.String("transcribe-model", "", "override the provider default model")
 	sttLang := fs.String("transcribe-lang", "", "ISO-639-1 language hint")
-	voiceProvider := fs.String("voice", "", "elevenlabs, to send voice notes spoken in your own voice")
-	voiceID := fs.String("voice-id", "", "which voice to speak in, overrides ELEVENLABS_VOICE_ID")
-	agentChat := fs.String("agent-chat", "", "the ONE chat an assistant answers automatically")
-	agentCmd := fs.String("agent-command", "", "command to run for each message, text arrives on stdin")
-	agentArgs := fs.String("agent-args", "", "space separated arguments for that command")
-	agentDir := fs.String("agent-dir", "", "working directory for that command")
 
 	args := os.Args[1:]
 	command := ""
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		command, args = args[0], args[1:]
+	}
+	if err := refuseRemovedFlags(args); err != nil {
+		return err
 	}
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -180,30 +143,6 @@ func run() error {
 	}
 	defer st.Close()
 
-	// Files are sent only from chosen directories. The default is an outbox
-	// inside the data directory, created here so it exists to be filled.
-	fileRoots := splitList(*sendDir)
-	if len(fileRoots) == 0 && *allowSend {
-		outbox := filepath.Join(*dataDir, "outbox")
-		if err := os.MkdirAll(outbox, 0o700); err != nil {
-			return fmt.Errorf("create outbox: %w", err)
-		}
-		fileRoots = []string{outbox}
-	}
-
-	guard, err := safety.New(safety.Config{
-		AllowSend: *allowSend,
-		Allowlist: splitList(*sendTo),
-		PerMinute: *rateLimit,
-		AuditPath: filepath.Join(*dataDir, "audit.log"),
-		FileRoots: fileRoots,
-		DataDir:   *dataDir,
-	})
-	if err != nil {
-		return err
-	}
-	defer guard.Close()
-
 	stt, err := transcribe.New(transcribe.Config{
 		Provider: *sttProvider,
 		APIKey:   transcriptionKey(*sttProvider),
@@ -217,36 +156,6 @@ func run() error {
 		fmt.Fprintf(os.Stderr, "Transcribing voice notes with %s.\n", stt.Name())
 	}
 
-	vid := *voiceID
-	if vid == "" {
-		vid = os.Getenv("ELEVENLABS_VOICE_ID")
-	}
-	speaker, err := voice.New(voice.Config{
-		Provider: *voiceProvider,
-		APIKey:   os.Getenv("ELEVENLABS_API_KEY"),
-		VoiceID:  vid,
-	})
-	if err != nil {
-		return err
-	}
-	if speaker != nil {
-		fmt.Fprintf(os.Stderr, "Voice notes enabled via %s.\n", speaker.Name())
-	}
-
-	responder, err := agent.New(agent.Config{
-		ChatJID: *agentChat,
-		Command: *agentCmd,
-		Args:    splitArgs(*agentArgs),
-		WorkDir: *agentDir,
-	})
-	if err != nil {
-		return err
-	}
-	if responder != nil {
-		fmt.Fprintf(os.Stderr, "Auto-reply on: %s\n", responder.Describe())
-		fmt.Fprintln(os.Stderr, "That chat can run commands on this machine. Treat it as a terminal.")
-	}
-
 	client, err := wa.New(ctx, wa.Options{
 		DataDir:     *dataDir,
 		Store:       st,
@@ -254,8 +163,6 @@ func run() error {
 		Debug:       *debug,
 		Transcriber: stt,
 		DeviceName:  *deviceName,
-		Responder:   responder,
-		Speaker:     speaker,
 	})
 	if err != nil {
 		return err
@@ -271,15 +178,10 @@ func run() error {
 		return nil
 	}
 
-	if guard.ReadOnly() {
-		fmt.Fprintln(os.Stderr, "Running read-only. Pass --allow-send to permit sending.")
-	} else {
-		fmt.Fprintln(os.Stderr, "Sending is enabled. Every write is recorded in audit.log.")
-		fmt.Fprintf(os.Stderr, "Files can be sent from: %s\n", strings.Join(fileRoots, ", "))
-	}
-
 	mcpserver.Version = version
-	srv := mcpserver.New(mcpserver.Deps{Store: st, Client: client, Guard: guard, Voice: speaker})
+	fmt.Fprintln(os.Stderr, "Read-only. This server cannot send messages.")
+
+	srv := mcpserver.New(mcpserver.Deps{Store: st, Client: client})
 
 	if *httpAddr != "" {
 		return serveHTTP(ctx, srv, *httpAddr, *httpToken, *publicHost)
@@ -343,26 +245,29 @@ func transcriptionKey(provider string) string {
 	return ""
 }
 
-// splitArgs splits a command's arguments on whitespace. Deliberately not a
-// shell parse: no quoting, no globbing, no substitution, so nothing in a
-// message can smuggle an extra argument through.
-func splitArgs(s string) []string {
-	if strings.TrimSpace(s) == "" {
-		return nil
-	}
-	return strings.Fields(s)
+// removedFlags were how sending, spoken replies and auto-reply were switched
+// on. That code is gone, so these are refused by name rather than with the flag
+// package's generic "not defined", which would read like a typo to fix.
+var removedFlags = []string{
+	"allow-send", "send-to", "rate-limit", "send-dir",
+	"voice", "voice-id",
+	"agent-chat", "agent-command", "agent-args", "agent-dir",
 }
 
-func splitList(s string) []string {
-	if strings.TrimSpace(s) == "" {
-		return nil
-	}
-	parts := strings.Split(s, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if p = strings.TrimSpace(p); p != "" {
-			out = append(out, p)
+func refuseRemovedFlags(args []string) error {
+	for _, arg := range args {
+		if arg == "--" {
+			return nil
+		}
+		if !strings.HasPrefix(arg, "-") {
+			continue
+		}
+		name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		for _, removed := range removedFlags {
+			if name == removed {
+				return fmt.Errorf("--%s was removed. This server is read-only and cannot send messages; drop the flag from your client config", removed)
+			}
 		}
 	}
-	return out
+	return nil
 }

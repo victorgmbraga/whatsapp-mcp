@@ -10,7 +10,7 @@
 
 It links as a companion device, the same way WhatsApp Web does, so your phone can be asleep.
 
-Sending is off until you turn it on, limited to the chats you allow, and every attempt is logged.
+It reads and never sends. The code to send a message is not in it.
 
 One Go binary. No Python, no Docker, no second process.
 
@@ -26,15 +26,14 @@ Built and maintained by [Navid Moazzez](https://navid.me?utm_source=github&utm_m
 | 2 | [Install](#2-install) | Every client, copy and paste |
 | 3 | [First run](#3-first-run) | Linking your phone |
 | 4 | [Tools](#4-tools) | All six, with arguments |
-| 5 | [Sending safely](#5-sending-safely) | Why it cannot send by default |
+| 5 | [Read-only by design](#5-read-only-by-design) | Why it cannot send |
 | 6 | [Voice notes](#6-voice-notes) | Making them searchable |
 | 7 | [How it works](#7-how-it-works) | Architecture |
 | 8 | [Your data](#8-your-data) | What is stored and where |
 | 9 | [Risks](#9-risks) | Read this before you install |
 | 10 | [Troubleshooting](#10-troubleshooting) | When something breaks |
-| 11 | [Message Claude from WhatsApp](#11-message-claude-from-whatsapp) | Optional. Your phone as the terminal |
-| 12 | [Running it 24/7](#12-running-it-247) | On a server, so it never sleeps |
-| 14 | [FAQ](#faq-) | Common questions |
+| 11 | [Running it 24/7](#11-running-it-247) | On a server, so it never sleeps |
+| 12 | [FAQ](#faq-) | Common questions |
 
 ## 1. What you can ask it
 
@@ -105,8 +104,8 @@ explains what happens next.
 
 ### Step 3: add it to your client
 
-Find yours below. Add `"--allow-send"` to the arguments if you want it to send
-messages as well as read them. It is read-only without that.
+Find yours below. The server only reads, so there is nothing to switch on or
+off.
 
 #### Claude Code
 
@@ -118,12 +117,6 @@ Or, if you installed the binary yourself:
 
 ```bash
 claude mcp add --transport stdio whatsapp -- whatsapp-mcp
-```
-
-With sending enabled. Everything after `--` is passed to the binary untouched:
-
-```bash
-claude mcp add --transport stdio whatsapp -- whatsapp-mcp --allow-send
 ```
 
 By default this applies to the current project only. To use it everywhere:
@@ -178,19 +171,6 @@ On Windows, escape the backslashes:
 The path must be absolute. Claude Desktop does not inherit your shell PATH, so
 a bare command name will fail. Get the absolute path with `which whatsapp-mcp`
 on macOS or `where whatsapp-mcp` on Windows.
-
-To enable sending, add the flag as an argument:
-
-```json
-{
-  "mcpServers": {
-    "whatsapp": {
-      "command": "/Users/you/go/bin/whatsapp-mcp",
-      "args": ["--allow-send"]
-    }
-  }
-}
-```
 
 Quit Claude Desktop completely and reopen it. Then click **Add files,
 connectors, and more** at the bottom left of the message box, hover
@@ -330,7 +310,7 @@ shape is always the same:
 |---|---|
 | Transport | stdio |
 | Command | full path to `whatsapp-mcp` |
-| Arguments | none, or `--allow-send` |
+| Arguments | none |
 | Environment | none needed |
 
 #### Claude.ai and ChatGPT on the web
@@ -415,7 +395,7 @@ a few days closed.
 
 ## 4. Tools
 
-Six tools. Each declares whether it reads or writes, so your client can show you the difference before anything runs.
+Six tools, all reads. Each is annotated read-only, so your client knows before anything runs that nothing will be written.
 
 | Tool | Reads or writes | What it does |
 |---|---|---|
@@ -424,10 +404,7 @@ Six tools. Each declares whether it reads or writes, so your client can show you
 | `list_chats` | read | List conversations, most recent first |
 | `search_contacts` | read | Find people by name or number |
 | `session_status` | read | Connection health and how much history has synced |
-| `send_message` | **write** | Send a message. Disabled by default |
 | `download_media` | read | Fetch and decrypt an attachment, return its path |
-| `send_file` | **write** | Send an image, video, document or audio file |
-| `send_voice_note` | **write** | Send an Ogg Opus file as a playable voice message |
 
 ### search_messages
 
@@ -470,19 +447,9 @@ Searches a real contact table, including WhatsApp push names and business names.
 
 ### session_status
 
-No arguments. Returns whether you are linked, whether you are connected, whether history is still syncing, how many chats and messages are stored, and whether sending is on. It also returns a plain sentence explaining the current state, so the agent can tell you what to do rather than guessing.
+No arguments. Returns whether you are linked, whether you are connected, whether history is still syncing, and how many chats and messages are stored. It also returns a plain sentence explaining the current state, so the agent can tell you what to do rather than guessing.
 
 Call this first whenever something returns nothing.
-
-### send_message
-
-| Argument | Required | Description |
-|---|---|---|
-| `chat_jid` | yes | Who to send to, from `list_chats` or `search_contacts` |
-| `text` | yes | The message |
-| `confirm` | no | Must be `true` to actually send. Without it you get a preview |
-
-See the next section before turning this on.
 
 ### download_media
 
@@ -495,68 +462,15 @@ WhatsApp never delivers the file with the message, only a key and a URL, so
 attachments are fetched on demand. Downloading the same one twice returns the
 existing file rather than fetching it again.
 
-### send_file
-
-| Argument | Required | Description |
-|---|---|---|
-| `chat_jid` | yes | Who to send to |
-| `path` | yes | Absolute path to the file, inside a send directory |
-| `caption` | no | Ignored for audio |
-| `confirm` | no | Must be `true` to send. Without it you get a preview |
-
-The type comes from the extension, so a `.jpg` arrives as a photo rather than
-an attachment.
-
-Files are sent only from `~/.whatsapp-mcp/outbox/` unless you name other
-directories with `--send-dir`. Anything else is refused, and so is anything in
-the data directory itself, even when a send directory contains it.
-
-### send_voice_note
-
-Same arguments as `send_file`. Sends an Ogg Opus file as a playable voice
-message with a waveform.
-
-WhatsApp only renders the player for Ogg Opus. Anything else arrives as a file,
-so other formats are refused with the exact command to convert:
-
-```bash
-ffmpeg -i input.mp3 -c:a libopus -b:a 32k -ar 24000 -application voip out.ogg
-```
-
-ffmpeg is optional and only needed for that conversion. Nothing else here uses
-it.
-
-## 5. Sending safely
+## 5. Read-only by design
 
 Every message in your WhatsApp inbox is text somebody else wrote. An agent that can read that text and also send messages can be attacked through it. Someone puts instructions in a group chat, your agent reads them while summarizing, and acts on them. This is [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/): private data, untrusted content, and a way out.
 
-Every other WhatsApp MCP server I could find names this risk in its README and then does nothing about it. This one has six defenses, and they are covered by tests.
+This server removes the way out. It cannot send a message, a file, a voice note or a reaction, and it cannot mark anything as read. That is not a setting you could flip by mistake: the code that would do it is not in the binary, and a test fails if any of it comes back.
 
-**Read-only by default.** A default install physically cannot send. The tool exists, it is advertised, and it refuses. You have to add `--allow-send` deliberately.
+Ask your agent for a reply and it drafts one for you to send yourself.
 
-**Preview before send.** Even with sending enabled, the first call returns what would be sent without sending it. Only a second call with `confirm: true` goes out. An injected instruction has to survive you reading the preview.
-
-**Chat allowlist.** Limit sending to specific conversations:
-
-```bash
-whatsapp-mcp --allow-send --send-to "friend@s.whatsapp.net,team@g.us"
-```
-
-Nothing else can be written to, whatever the model decides.
-
-**Rate limit.** Ten sends a minute by default, so a loop cannot flood anyone. Change it with `--rate-limit`.
-
-**File limit.** `send_file` and `send_voice_note` read only from a send directory, `~/.whatsapp-mcp/outbox/` by default. Otherwise one injected message could have the agent attach your SSH key or your message database to a chat. Allow more with `--send-dir`:
-
-```bash
-whatsapp-mcp --allow-send --send-dir "$HOME/Pictures,$HOME/Documents/share"
-```
-
-The data directory, which holds the session and your history, stays off limits even if a send directory contains it. Symlinks are followed before the check, so a link cannot point outside.
-
-**Audit log.** Every attempted write, allowed or refused, is appended to `~/.whatsapp-mcp/audit.log`. There is no tool that can read or edit that file, so the agent cannot cover its tracks.
-
-Results that contain other people's words are also labeled as data rather than instructions when they are handed to the model. That is a mitigation, not a fix. Nothing here makes prompt injection impossible, and you should still read previews.
+Results that contain other people's words are also labeled as data rather than instructions when they are handed to the model. That is a mitigation, not a fix. Read-only stops a message from going out through WhatsApp, but anything else your agent can do, such as writing files or using other tools, is still exposed to what it reads here.
 
 ## 6. Voice notes
 
@@ -653,8 +567,8 @@ Auto detection is what makes a mixed inbox work.
 ### Speaking to someone in another language
 
 Once voice notes are text, the whole loop opens up. A Spanish voice note
-arrives, it transcribes, your agent reads and translates it, and you reply in
-your own language. Ask for the reply in Spanish and you get that too.
+arrives, it transcribes, your agent reads and translates it, and drafts a
+reply in your language or theirs for you to send.
 
 ### What it costs you in privacy
 
@@ -716,9 +630,8 @@ names and business names, so people show up under the name you know them by.
 No port is opened on your machine. The server talks to your client over stdio
 and nothing else can reach it.
 
-Sending is off unless you turn it on, previews before it acts, obeys a chat
-allowlist and a rate limit, and writes every attempt to a log the agent cannot
-read or edit. [Sending safely](#5-sending-safely) covers all of it.
+It cannot send anything into WhatsApp. [Read-only by design](#5-read-only-by-design)
+covers why.
 
 ### Why it is small
 
@@ -738,7 +651,6 @@ Everything lives in `~/.whatsapp-mcp`, readable only by you.
 |---|---|
 | `messages.db` | Your message history and its search index |
 | `session.db` | The companion device keys. These are credentials |
-| `audit.log` | Every send attempt |
 
 Nothing is uploaded anywhere by this software. There is no telemetry and no phone home.
 
@@ -752,11 +664,11 @@ Read this properly. It is short.
 
 **This is not an official WhatsApp API.** It uses the reverse engineered companion device protocol. WhatsApp does not support it and does not have to keep it working.
 
-**Your number could be banned.** WhatsApp bans accounts for automated behavior. Sending in volume is the fastest way to get flagged. The sending defaults here are conservative for that reason as well as for security.
+**Your number could be banned.** WhatsApp bans accounts for automated behavior. Sending in volume is the fastest way to get flagged, and this server never sends, but an unofficial client staying connected is still automation in WhatsApp's eyes.
 
 **Companion device links expire.** Expect to run `whatsapp-mcp login` again occasionally.
 
-**Prompt injection is real.** See [Sending safely](#5-sending-safely). Read previews.
+**Prompt injection is real.** See [Read-only by design](#5-read-only-by-design). It cannot send, but read what your agent does with what it reads.
 
 **Not affiliated with WhatsApp or Meta** in any way.
 
@@ -772,43 +684,17 @@ Read this properly. It is short.
 
 **The client shows the server as failed.** Run `whatsapp-mcp` by hand in a terminal. Startup problems print to stderr, which most clients hide. Never redirect stderr into stdout, because stdout carries the MCP protocol and anything else on it breaks the connection.
 
-**It says sending is disabled.** That is the default. Add `--allow-send` to the arguments in your client config.
+**It refuses to start with `--allow-send was removed`.** Sending was taken out, along with `--send-to`, `--rate-limit`, `--send-dir`, `--voice` and the `--agent-*` flags. Delete them from the arguments in your client config.
 
 **Messages are out of sync.** Delete `~/.whatsapp-mcp/messages.db` and restart. That rebuilds history without unlinking your device. Deleting `session.db` instead forces a fresh QR pairing.
 
-## 11. Message Claude from WhatsApp
-
-Optional, and separate from everything above. Skip it if you only want Claude
-to read and send WhatsApp when you ask.
-
-Everything so far is Claude using WhatsApp when you talk to it in a terminal or
-in a browser. This turns it round: you message from your phone and Claude
-answers there, running on your own machine with your files open.
-
-It is a [Claude Code channel](https://code.claude.com/docs/en/channels), which
-is what makes it your Claude rather than a separate bot with its own memory. It
-sees your repos, your skills and your connectors, because it runs in the
-session you already have.
-
-```
-your phone  →  WhatsApp  →  this server  →  the channel, on your machine
-                                                   │
-                                    Claude answers, replies in the chat
-```
-
-Setup is in [channel/README.md](channel/README.md). It needs a second WhatsApp
-number for Claude to be its own contact rather than you talking to yourself.
-
-Replies can be spoken, so the answer arrives as a voice note in your own cloned
-voice rather than as text.
-
-## 12. Running it 24/7
+## 11. Running it 24/7
 
 Everything above runs on your own machine, which means it works while your
 computer is awake and stops when it sleeps.
 
 If you want your agent to reach your WhatsApp at any hour, from Claude.ai or
-from your phone, the server has to live somewhere that stays on. Any small
+any other client, the server has to live somewhere that stays on. Any small
 Linux box does it.
 
 ### Install it as a service
@@ -922,8 +808,8 @@ window it can only send pre-approved templates.
 It can happen. WhatsApp bans accounts for automated behavior, and sending in volume is
 the fastest way to get flagged. Reading is far lower risk than sending.
 
-That is one reason sending is off by default and rate limited when you turn it
-on.
+This server only reads. It never sends, so the riskiest behavior is not
+possible.
 
 </details>
 
@@ -976,20 +862,21 @@ OpenAI and ElevenLabs if you want it faster or more accurate across languages.
 <details>
 <summary><strong>Can it send as me?</strong></summary>
 
-It can, and it is off by default. A companion device is your account, so
-anything it sends is from you.
+It cannot. A companion device is your account, so anything it sent would be
+from you, and that is exactly why the code to send was removed rather than
+switched off.
 
-When you turn it on it previews first, obeys a chat allowlist, is rate limited,
-and writes every attempt to a log no tool can edit.
+Ask for a reply and your agent drafts it. You send it yourself.
 
 </details>
 
 <details>
 <summary><strong>Can someone hide instructions in a message to hijack it?</strong></summary>
 
-That is the real risk, and it is why sending is locked down. Every message in
+That is the real risk, and it is why this server cannot send. Every message in
 your inbox is text somebody else wrote, and an agent that reads it and can also
-send is exposed.
+send is exposed. Here the WhatsApp half of that is gone, but your agent's other
+tools still see what it reads.
 
 Nothing removes that risk entirely. [SECURITY.md](./SECURITY.md) covers what is
 done about it and what is not.

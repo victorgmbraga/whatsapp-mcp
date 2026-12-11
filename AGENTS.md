@@ -5,7 +5,7 @@ For agents editing this repository. Users read the README.
 ## What this is
 
 A Go binary that links to WhatsApp as a companion device, the same protocol
-WhatsApp Web uses, and exposes the account over MCP. It is distributed through
+WhatsApp Web uses, and exposes its history over MCP, read-only. It is distributed through
 npm as a platform-specific wrapper, so a reader installs it with `npx` and never
 sees Go.
 
@@ -13,38 +13,35 @@ sees Go.
 cmd/whatsapp-mcp/     entry point
 internal/wa/          the WhatsApp client and media handling
 internal/mcpserver/   tool registration
-internal/safety/      the send guard: allowlist, rate limit, audit
 internal/store/       local message history
 internal/transcribe/  voice note transcription, optional
-internal/agent/       the agent-facing surface
 npm/                  the wrapper published to npm
 ```
 
 ## Non-negotiables
 
-**Sending is OFF by default, and this repo is the exception to the house rule.**
+**This server is read-only. Do not add sending back.**
 
-Everywhere else, writes work by default, because publishing is the point of a
-publishing tool. That reasoning does not transfer here:
+Sending was removed from the code, not switched off: no send tools, no
+auto-reply, no spoken replies, no flag that turns any of it on. Reasons:
 
-- The point of this server is reading your own history. Sending is a secondary
-  convenience, not the reason anybody installs it.
-- A WhatsApp inbox is the most injectable surface in this whole family of
-  servers. Every message is text a stranger chose, and a message in a group can
-  instruct a model to forward private history somewhere.
+- The point of this server is reading your own history.
+- A WhatsApp inbox is the most injectable surface there is. Every message is
+  text a stranger chose, and a message in a group can instruct a model to
+  forward private history somewhere. Without a way to send, that forward
+  cannot happen through WhatsApp.
 - A wrong send goes to a named human being who knows you, cannot be unsent, and
   costs a relationship rather than a deleted post.
 - WhatsApp bans accounts for automated behavior. A wrong send risks the number.
 
-So `AllowSend` must be explicitly enabled, an allowlist can narrow sends to
-specific chats, sends are capped per rolling minute, and every attempt is
-appended to an audit log. Do not "correct" this to match the other servers.
+That covers anything that writes into WhatsApp under the user's name: messages,
+uploads, reactions, edits, deletions, read receipts, typing indicators, group
+changes. When a user wants a reply, the model drafts it and the user sends it.
 
-**The guard is the defence, not the README.** Naming prompt injection in prose
-does nothing. `internal/safety/guard.go` is what actually stops it.
-
-**Never add anything that sends in bulk or on a schedule.** Volume is what gets
-a number banned, and this is somebody's personal account.
+**The test is the defence, not the README.** `internal/wa/readonly_test.go`
+fails if any whatsmeow write call appears in the source, and
+`internal/mcpserver/server_test.go` fails if a tool outside the six known reads
+is registered. Do not loosen either to make a change pass.
 
 ## Before claiming it works
 
