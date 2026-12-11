@@ -2,7 +2,6 @@
 
 # WhatsApp MCP
 
-[![npm](https://img.shields.io/npm/v/@thenavidm/whatsapp-mcp?color=orange&label=npm)](https://www.npmjs.com/package/@thenavidm/whatsapp-mcp)
 [![License](https://img.shields.io/badge/License-MIT-blue)](./LICENSE)
 [![YouTube](https://img.shields.io/badge/YouTube-@thenavidm-red?logo=youtube&logoColor=white)](https://youtube.com/@thenavidm?sub_confirmation=1)
 [![X](https://img.shields.io/badge/X-@thenavidm-black?logo=x)](https://x.com/thenavidm)
@@ -55,33 +54,54 @@ Three steps. Get the binary, link your phone, point your client at it.
 
 ### Step 1: get the binary
 
-```bash
-npx -y @thenavidm/whatsapp-mcp version
-```
+There are two ways. Neither needs Node, Python, Docker, ffmpeg or a C compiler.
 
-That downloads the prebuilt binary for your platform and runs it. Node 20 or newer.
-
-If you would rather have it on your PATH as a normal command:
-
-```bash
-npm install -g @thenavidm/whatsapp-mcp
-```
-
-That is the whole prerequisite list. No Python, no uv, no ffmpeg, and no C
-compiler on Windows.
-
-Check it worked:
+**Download a release.** Prebuilt binaries for macOS, Linux and Windows are on
+the [releases page](https://github.com/victorgmbraga/whatsapp-mcp/releases),
+with a `SHA256SUMS` file to check them against. On macOS or Linux, set
+`PLATFORM` to `darwin_arm64`, `darwin_amd64`, `linux_amd64` or `linux_arm64`:
 
 ```bash
-whatsapp-mcp version
+PLATFORM=darwin_arm64
+BASE=https://github.com/victorgmbraga/whatsapp-mcp/releases/latest/download
+curl -fsSLO "$BASE/whatsapp-mcp_$PLATFORM.tar.gz"
+curl -fsSLO "$BASE/SHA256SUMS"
+grep " whatsapp-mcp_$PLATFORM.tar.gz\$" SHA256SUMS | shasum -a 256 -c -
+tar -xzf "whatsapp-mcp_$PLATFORM.tar.gz"
+sudo mv whatsapp-mcp /usr/local/bin/
 ```
 
-If the command is not found, Go's bin directory is not on your PATH:
+Do not skip the `shasum` line. If it does not print `OK`, delete the download
+and do not run it. On Linux without `shasum`, `sha256sum -c -` does the same.
+
+On Windows, download `whatsapp-mcp_windows_amd64.zip` and `SHA256SUMS` from the
+releases page, compare the hash, then unzip it somewhere permanent:
+
+```powershell
+(Get-FileHash whatsapp-mcp_windows_amd64.zip -Algorithm SHA256).Hash
+Select-String whatsapp-mcp_windows_amd64.zip SHA256SUMS
+```
+
+The two hashes must match, ignoring case.
+
+**Build from source** with Go 1.26 or newer:
+
+```bash
+go install github.com/victorgmbraga/whatsapp-mcp/cmd/whatsapp-mcp@latest
+```
+
+If the command is then not found, Go's bin directory is not on your PATH:
 
 | Platform | Add this to your PATH |
 |---|---|
 | macOS, Linux | `$(go env GOPATH)/bin`, usually `~/go/bin` |
 | Windows | `%USERPROFILE%\go\bin` |
+
+Either way, check it worked:
+
+```bash
+whatsapp-mcp version
+```
 
 You will need the full path to the binary for most clients below. Get it with:
 
@@ -110,14 +130,11 @@ off.
 #### Claude Code
 
 ```bash
-claude mcp add --transport stdio whatsapp -- npx -y @thenavidm/whatsapp-mcp
-```
-
-Or, if you installed the binary yourself:
-
-```bash
 claude mcp add --transport stdio whatsapp -- whatsapp-mcp
 ```
+
+If `whatsapp-mcp` is not on the PATH Claude Code sees, give the full path
+instead.
 
 By default this applies to the current project only. To use it everywhere:
 
@@ -699,13 +716,18 @@ Linux box does it.
 
 ### Install it as a service
 
+Put the binary at `/usr/local/bin/whatsapp-mcp` on the server first. Either
+download the `linux_amd64` or `linux_arm64` release there and check it, exactly
+as in [Step 1](#step-1-get-the-binary), or build it on your machine and upload
+it:
+
 ```bash
-# On your machine, build for the server and upload it
+# On your machine
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o whatsapp-mcp ./cmd/whatsapp-mcp
 scp whatsapp-mcp root@your-server:/usr/local/bin/whatsapp-mcp
 
 # On the server
-curl -fsSL https://raw.githubusercontent.com/thenavidm/whatsapp-mcp/main/deploy/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/victorgmbraga/whatsapp-mcp/main/deploy/install.sh | sudo bash
 ```
 
 The script is deliberately tidy about sharing a box with other services:
@@ -904,7 +926,7 @@ directory.
 
 ## Questions
 
-Run into a problem or have a question? [Open an issue](https://github.com/thenavidm/whatsapp-mcp/issues) and I will help.
+Run into a problem or have a question? [Open an issue](https://github.com/victorgmbraga/whatsapp-mcp/issues) and I will help.
 
 ## Built by
 

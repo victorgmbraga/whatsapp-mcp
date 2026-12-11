@@ -28,6 +28,19 @@ and never writes to WhatsApp.
 
 An existing `audit.log` is left where it is and no longer written.
 
+### Distribution
+
+- The npm package is gone. It downloaded the upstream author's release
+  binaries, which still contain sending. Install from this repository's
+  GitHub Releases or with `go install` instead; the README shows both.
+- The Go module path is now `github.com/victorgmbraga/whatsapp-mcp`, so
+  `go install` and `deploy/install.sh` build this code rather than upstream's.
+- Releases ship `.tar.gz` archives (which keep the executable bit), a `.zip`
+  for Windows and a `SHA256SUMS` file. The release workflow runs the tests
+  before building.
+- Removed the stale prebuilt binary in `npm-platform/`, which still contained
+  sending.
+
 ### Fixes
 
 - Downloaded attachments are named after their message id as well as their

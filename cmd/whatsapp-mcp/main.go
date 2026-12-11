@@ -23,10 +23,10 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/thenavidm/whatsapp-mcp/internal/mcpserver"
-	"github.com/thenavidm/whatsapp-mcp/internal/store"
-	"github.com/thenavidm/whatsapp-mcp/internal/transcribe"
-	"github.com/thenavidm/whatsapp-mcp/internal/wa"
+	"github.com/victorgmbraga/whatsapp-mcp/internal/mcpserver"
+	"github.com/victorgmbraga/whatsapp-mcp/internal/store"
+	"github.com/victorgmbraga/whatsapp-mcp/internal/transcribe"
+	"github.com/victorgmbraga/whatsapp-mcp/internal/wa"
 )
 
 // version is overridden at release time with -ldflags.
@@ -76,7 +76,7 @@ This server cannot send messages. There is no flag to turn that on.
 Everything is written to stderr. Stdout carries the MCP protocol and must stay
 clean, so never redirect stderr into stdout.
 
-Docs: https://github.com/thenavidm/whatsapp-mcp
+Docs: https://github.com/victorgmbraga/whatsapp-mcp
 `
 
 func main() {
