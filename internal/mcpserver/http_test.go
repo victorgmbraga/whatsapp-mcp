@@ -1,19 +1,40 @@
 package mcpserver
 
 import (
+	"bytes"
+	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/victorgmbraga/whatsapp-mcp/internal/store"
+	"github.com/victorgmbraga/whatsapp-mcp/internal/wa"
 )
 
 func TestServingHTTPWithoutATokenIsRefused(t *testing.T) {
-	cs, _ := session(t)
-	_ = cs
-
 	for _, token := range []string{"", "   "} {
-		if _, err := HTTPServer(nil, "127.0.0.1:0", token, ""); err == nil {
+		if _, err := HTTPServer(nil, "127.0.0.1:0", token); err == nil {
 			t.Errorf("token %q should be refused", token)
+		}
+	}
+}
+
+// The only client is an agent on this machine. Anything that could be reached
+// from the network is refused before a socket is opened.
+func TestOnlyLoopbackAddressesAreServed(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1:8787", "localhost:8787", "[::1]:8787", "127.0.0.2:0"} {
+		if _, err := HTTPServer(New(Deps{}), addr, "t"); err != nil {
+			t.Errorf("%s is loopback and should be allowed: %v", addr, err)
+		}
+	}
+	for _, addr := range []string{":8787", "0.0.0.0:8787", "[::]:8787", "192.168.1.10:8787", "example.com:8787", "127.0.0.1"} {
+		if _, err := HTTPServer(New(Deps{}), addr, "t"); err == nil {
+			t.Errorf("%s must be refused", addr)
 		}
 	}
 }
@@ -95,10 +116,10 @@ func TestHTTPAcceptsTheRightToken(t *testing.T) {
 	}
 }
 
-// The health check must work without a token so a tunnel can be tested, and it
-// must reveal nothing.
+// The health check must work without a token so the service can be probed, and
+// it must reveal nothing.
 func TestHealthCheckNeedsNoTokenAndLeaksNothing(t *testing.T) {
-	srv, err := HTTPServer(New(Deps{}), "127.0.0.1:0", "secret-token", "")
+	srv, err := HTTPServer(New(Deps{}), "127.0.0.1:0", "secret-token")
 	if err != nil {
 		t.Fatalf("build server: %v", err)
 	}
@@ -112,5 +133,81 @@ func TestHealthCheckNeedsNoTokenAndLeaksNothing(t *testing.T) {
 	}
 	if body := rec.Body.String(); strings.Contains(body, "secret-token") || len(body) > 32 {
 		t.Errorf("health check should reveal nothing, got %q", body)
+	}
+}
+
+// bearer adds the token to every request, as the agent's MCP client would.
+type bearer struct {
+	token string
+	next  http.RoundTripper
+}
+
+func (b bearer) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("Authorization", "Bearer "+b.token)
+	return b.next.RoundTrip(r)
+}
+
+// The path the agent actually uses: a real MCP client over streamable HTTP on
+// loopback, with the token, reading an image back from download_media.
+func TestAgentReadsAnImageOverHTTP(t *testing.T) {
+	png := append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 64)...)
+	p := filepath.Join(t.TempDir(), "IMG.jpg")
+	if err := os.WriteFile(p, png, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	srv := New(Deps{Store: st, Client: &fakeWA{attachments: map[string]wa.Attachment{
+		"IMG": {Path: p, MediaType: "image"},
+	}}})
+	const token = "wamcp_test_token_long_enough_to_pass_checks"
+	httpSrv, err := HTTPServer(srv, "127.0.0.1:0", token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(httpSrv.Handler)
+	t.Cleanup(ts.Close)
+
+	ctx := context.Background()
+	connect := func(tok string) (*mcp.ClientSession, error) {
+		return mcp.NewClient(&mcp.Implementation{Name: "agent", Version: "1"}, nil).Connect(ctx,
+			&mcp.StreamableClientTransport{
+				Endpoint:   ts.URL + "/",
+				HTTPClient: &http.Client{Transport: bearer{tok, http.DefaultTransport}},
+				MaxRetries: -1,
+			}, nil)
+	}
+
+	if cs, err := connect("wrong"); err == nil {
+		cs.Close()
+		t.Fatal("a wrong token must not get a session")
+	}
+
+	cs, err := connect(token)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { cs.Close() })
+
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "download_media",
+		Arguments: map[string]any{"chat_jid": "a@s.whatsapp.net", "message_id": "IMG"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("download_media over HTTP: %v %+v", err, res)
+	}
+	var got []byte
+	for _, c := range res.Content {
+		if ic, ok := c.(*mcp.ImageContent); ok && ic.MIMEType == "image/png" {
+			got = ic.Data
+		}
+	}
+	if !bytes.Equal(got, png) {
+		t.Fatalf("want the PNG bytes back intact over HTTP, got %d bytes", len(got))
 	}
 }

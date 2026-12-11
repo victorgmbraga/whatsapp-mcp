@@ -2,11 +2,42 @@
 
 | Component | Version | Last Updated |
 |-----------|---------|--------------|
-| whatsapp-mcp | 0.1.0 | 2026-08-30 |
+| whatsapp-mcp | 1.0.0 | 2026-12-11 |
 
 ---
 
 ## Unreleased
+
+### Breaking: one server, one agent
+
+The server now has a single deployment: a Linux server where it runs as its
+own systemd service and serves a local agent (Hermes) running as another user.
+
+- HTTP only, on loopback only. The stdio mode is gone, and a listen address
+  that is not loopback is refused. `--http` defaults to `127.0.0.1:8787`.
+- The bearer token comes from `--token-file`, never a flag, so it does not show
+  up in `ps`. A token file readable by every user, or shorter than 32
+  characters, is refused. `--token` and `--public-host` are refused by name.
+- The server refuses to start until the device is linked, instead of drawing
+  QR codes into the service log.
+- `download_media` returns the attachment's contents (image, audio or an
+  embedded file, up to 8 MB) instead of a path the agent cannot read.
+- Transcription keeps `local` and `groq`; `openai` and `elevenlabs` are gone.
+  The `local` error message now names openai-whisper and ffmpeg, which is what
+  it actually runs.
+- `deploy/install.sh` downloads and verifies the release, puts the token in
+  `/etc/whatsapp-mcp/token` for the agent's user and passes it to the service
+  with `LoadCredential`, configures transcription, and doubles as the update
+  path. The unit is further hardened.
+- Releases and CI are Linux amd64 only. The README is rewritten for this
+  deployment. `CONTRIBUTING.md`, `FUNDING.yml` and the repository topics are
+  removed.
+
+---
+
+## 1.0.0
+
+First release from this fork, 2026-12-11.
 
 ### Breaking: read-only
 

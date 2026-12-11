@@ -40,13 +40,8 @@ type Client struct {
 	wm *whatsmeow.Client
 	st *store.Store
 
-	// out is where pairing instructions and the QR code are drawn.
-	//
-	// This must never be os.Stdout. In stdio mode stdout carries the MCP
-	// JSON-RPC stream, and a single stray byte written there corrupts the
-	// protocol and the client disconnects. other implementations prints
-	// its QR to stdout, which is only survivable because its bridge is a
-	// separate process from its MCP server. In a single binary it is fatal.
+	// out is where pairing instructions, the QR code and background errors
+	// go. Stderr by default, which systemd sends to the journal.
 	out io.Writer
 
 	// stt is optional. When nil, voice notes are stored but not transcribed.
@@ -54,10 +49,6 @@ type Client struct {
 
 	// dataDir is where downloaded attachments are written.
 	dataDir string
-
-	// qrCodes, when set, receives each pairing code so a caller can render it
-	// itself rather than relying on the terminal drawing.
-	qrCodes chan<- string
 
 	mu        sync.RWMutex
 	connected bool
@@ -76,8 +67,6 @@ type Options struct {
 	Debug bool
 	// Transcriber turns voice notes into searchable text. Optional.
 	Transcriber transcribe.Transcriber
-	// QRCodes, when set, receives each pairing code as it is issued.
-	QRCodes chan<- string
 	// DeviceName is what shows under Linked Devices on the phone. Defaults to
 	// "WhatsApp MCP". WhatsApp shows "Other device" when a client sends
 	// nothing, which is what happens by default.
@@ -153,7 +142,6 @@ func New(ctx context.Context, opts Options) (*Client, error) {
 		out:     out,
 		stt:     opts.Transcriber,
 		dataDir: opts.DataDir,
-		qrCodes: opts.QRCodes,
 	}
 	c.wm.AddEventHandler(c.handleEvent)
 	return c, nil
@@ -181,12 +169,8 @@ func (c *Client) Connect(ctx context.Context) error {
 	for evt := range qrChan {
 		switch evt.Event {
 		case "code":
-			// The raw code is emitted on its own line as well as drawn, so a
-			// wrapper can render the QR somewhere better than a terminal. A
-			// browser popup is far easier to scan than terminal blocks.
-			if c.qrCodes != nil {
-				c.qrCodes <- evt.Code
-			}
+			// The raw code is printed on its own line as well as drawn, so it
+			// can be pasted into any QR generator if the terminal mangles it.
 			fmt.Fprintln(c.out, "\nScan this with WhatsApp on your phone.")
 			fmt.Fprintln(c.out, "Settings, then Linked Devices, then Link a Device.")
 			fmt.Fprintf(c.out, "\nQR-CODE: %s\n\n", evt.Code)
@@ -596,7 +580,7 @@ func (c *Client) onHistorySync(ctx context.Context, evt *events.HistorySync) {
 // Failure is deliberately quiet. A voice note that cannot be transcribed is
 // still stored and still readable; only the search text is missing, and an
 // error here must not lose the message.
-func (c *Client) transcribeVoiceNote(evt *events.Message) string {
+func (c *Client) transcribeVoiceNote(evt *events.Message) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 
@@ -604,18 +588,18 @@ func (c *Client) transcribeVoiceNote(evt *events.Message) string {
 	data, err := c.wm.Download(ctx, audio)
 	if err != nil {
 		fmt.Fprintf(c.out, "transcription: could not fetch voice note %s: %v\n", evt.Info.ID, err)
-		return ""
+		return
 	}
 
-	// WhatsApp voice notes are Ogg Opus, which every supported provider
-	// accepts directly. No conversion and no ffmpeg needed on this path.
+	// WhatsApp voice notes are Ogg Opus. Groq takes that as is, and local
+	// whisper decodes it with ffmpeg.
 	text, err := c.stt.Transcribe(ctx, data, "voice-note.ogg")
 	if err != nil {
 		fmt.Fprintf(c.out, "transcription failed for %s: %v\n", evt.Info.ID, err)
-		return ""
+		return
 	}
 	if strings.TrimSpace(text) == "" {
-		return ""
+		return
 	}
 
 	// Writing the transcript fires the FTS trigger, so it becomes searchable
@@ -628,7 +612,6 @@ func (c *Client) transcribeVoiceNote(evt *events.Message) string {
 		},
 		Transcript: text,
 	})
-	return text
 }
 
 // SyncContacts copies WhatsApp's own contact list into the store.

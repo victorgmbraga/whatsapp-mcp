@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -20,13 +22,53 @@ func TestRemovedFlagsAreRefusedByName(t *testing.T) {
 			t.Errorf("%v: want a read-only explanation, got %v", args, err)
 		}
 	}
+
+	// A token on the command line is visible to every user through ps.
+	if err := refuseRemovedFlags([]string{"--token", "wamcp_x"}); err == nil || !strings.Contains(err.Error(), "--token-file") {
+		t.Errorf("--token should point at --token-file, got %v", err)
+	}
+	if err := refuseRemovedFlags([]string{"--public-host=x.example.com"}); err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Errorf("--public-host should explain loopback, got %v", err)
+	}
+}
+
+func TestTokenFileIsRequiredPrivateAndLongEnough(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string, mode os.FileMode) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	good := "wamcp_" + strings.Repeat("a", 64)
+
+	if _, err := readToken(""); err == nil {
+		t.Error("no token file should be refused")
+	}
+	if _, err := readToken(filepath.Join(dir, "missing")); err == nil {
+		t.Error("a missing token file should be refused")
+	}
+	if _, err := readToken(write("short", "abc\n", 0o600)); err == nil {
+		t.Error("a short token should be refused")
+	}
+	if _, err := readToken(write("public", good, 0o644)); err == nil {
+		t.Error("a token file every user can read should be refused")
+	}
+	got, err := readToken(write("ok", good+"\n", 0o640))
+	if err != nil || got != good {
+		t.Errorf("want the trimmed token, got %q, %v", got, err)
+	}
 }
 
 func TestCurrentFlagsPass(t *testing.T) {
 	for _, args := range [][]string{
 		nil,
 		{"--data-dir", "/tmp/x", "--transcribe", "local"},
-		{"--http", "127.0.0.1:8765", "--token", "wamcp_x"},
+		{"--http", "127.0.0.1:8765", "--token-file", "/run/credentials/x/token"},
 		{"--device-name", "voice"}, // a value that happens to match a removed name
 		{"--", "--allow-send"},     // after --, nothing is a flag
 	} {

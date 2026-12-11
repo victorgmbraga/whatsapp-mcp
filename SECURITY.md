@@ -47,52 +47,65 @@ What read-only does not cover: anything else your agent can do. If the same
 session can write files, browse or use other tools, an injected message can
 still try to steer those. Read what your agent does with what it reads.
 
+## Isolation from the agent
+
+The service runs as its own user, `whatsappmcp`, and the agent as another,
+`hermes`. The session keys, the database and downloaded media sit in
+`/var/lib/whatsapp-mcp`, mode 700, so the agent cannot read them even with a
+shell. This matters because `session.db` is a live credential: anyone holding
+it can act as the account, including sending, which would undo read-only.
+
+For the same reason `download_media` returns the file's contents rather than
+its path. The path would be useless to the agent, and it is not shown.
+
 ## The network
 
-Nothing listens by default. In stdio mode there is no port at all.
+The server listens on loopback only. A listen address that is not a loopback
+IP or `localhost` is refused at startup, so nothing reaches it from the
+network, and the SDK's DNS rebinding protection stays on.
 
-With `--http`, a bearer token is mandatory and the server refuses to start
-without one. Tokens are compared in constant time, and the `Bearer` scheme is
-required, so a bare token is rejected.
+Loopback is shared by every user on the machine, so a bearer token is still
+mandatory. It is read from a file, never a flag, because every user can see a
+process's arguments in `ps`. A token file readable by all users, or shorter
+than 32 characters, is refused. `deploy/install.sh` keeps it at
+`/etc/whatsapp-mcp/token`, owned by root and readable by the agent's group,
+and hands the service a private copy with systemd's `LoadCredential`.
 
-Behind a reverse proxy, `--public-host` restricts the server to exactly one
-hostname. That replaces the SDK's DNS-rebinding protection with something
-stricter: it allows one name rather than any loopback name.
+Tokens are compared in constant time, and the `Bearer` scheme is required, so
+a bare token is rejected.
 
-`/healthz` needs no token, returns `ok`, and reveals nothing, so a tunnel can
-be tested without exposing the token.
+`/healthz` needs no token, returns `ok`, and reveals nothing.
 
 ## Your data
 
-| File | What it is |
+| Path | What it is |
 |---|---|
-| `messages.db` | Your history and its search index |
-| `session.db` | Companion device keys. **These are credentials** |
-| `media/` | Attachments you downloaded |
-
-All of it under a directory created mode 700.
+| `/var/lib/whatsapp-mcp/messages.db` | The history and its search index |
+| `/var/lib/whatsapp-mcp/session.db` | Companion device keys. **These are credentials** |
+| `/var/lib/whatsapp-mcp/media/` | Attachments fetched by `download_media` |
+| `/etc/whatsapp-mcp/token` | Bearer token, root and the agent's group |
+| `/etc/whatsapp-mcp/env` | API keys, root only |
 
 Nothing is uploaded by this software. No telemetry, no phone home.
 
-Two exceptions you opt into explicitly:
+Two exceptions:
 
-**Transcription.** With a hosted provider, the audio of a voice note is
-uploaded to transcribe it. Nothing else is. Use `local` and nothing leaves
-your machine.
+**Transcription with groq.** The audio of a voice note is uploaded to
+transcribe it. Nothing else is. With `local`, nothing leaves the server.
 
-**Your agent.** Anything a tool returns enters your conversation with the
-model, and that conversation goes to whoever runs it. This is true of every
-MCP server, and it is the decision to understand before installing this one.
+**The agent.** Anything a tool returns enters the agent's conversation with
+its model, and that conversation goes to whoever runs the model.
 
-## Running on a server
+## The service
 
-`deploy/install.sh` gives the service its own user with no shell, its own 700
-directory, loopback binding only, and systemd hardening: `NoNewPrivileges`,
-`ProtectSystem=strict`, `ProtectHome`, one writable path, restricted address
-families, and a memory cap.
+`deploy/install.sh` downloads the release and installs it only if it matches
+the published `SHA256SUMS`. The unit runs with no capabilities and
+`NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`,
+`PrivateDevices`, `ProtectProc=invisible`, one writable path, restricted
+namespaces and address families, a 077 umask and a memory cap.
 
-The session database is a live credential for your WhatsApp account. Anyone
-who reads it can act as you. Treat that box accordingly.
+The session database is a live credential for the WhatsApp account. Anyone
+with root on this server can act as it. Treat the server accordingly.
 
 ## What this cannot protect you from
 

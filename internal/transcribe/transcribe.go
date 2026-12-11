@@ -35,16 +35,17 @@ type Transcriber interface {
 
 // Config selects and configures a provider.
 type Config struct {
-	// Provider is one of local, groq, openai, elevenlabs, or empty for off.
+	// Provider is local, groq, or empty for off.
 	Provider string
-	// APIKey for the hosted providers.
+	// APIKey for groq.
 	APIKey string
 	// Model overrides the provider default.
 	Model string
 	// Language is an optional ISO-639-1 hint, for example "es". Leave empty to
 	// let the provider detect it, which is what you want for mixed languages.
 	Language string
-	// Binary is the local whisper executable. Defaults to "whisper".
+	// Binary is the local whisper executable. Defaults to "whisper", the
+	// command line of the openai-whisper Python package.
 	Binary string
 }
 
@@ -60,7 +61,7 @@ func New(cfg Config) (Transcriber, error) {
 			bin = "whisper"
 		}
 		if _, err := exec.LookPath(bin); err != nil {
-			return nil, fmt.Errorf("local transcription needs %q on your PATH. Install whisper.cpp, or choose a hosted provider with --transcribe", bin)
+			return nil, fmt.Errorf("local transcription needs %q on the PATH: install openai-whisper (pip install openai-whisper) and ffmpeg system-wide, or use --transcribe groq", bin)
 		}
 		return &localWhisper{binary: bin, model: cfg.Model, language: cfg.Language}, nil
 
@@ -77,41 +78,18 @@ func New(cfg Config) (Transcriber, error) {
 			apiKey: cfg.APIKey, model: model, language: cfg.Language,
 		}, nil
 
-	case "openai":
-		if cfg.APIKey == "" {
-			return nil, fmt.Errorf("openai transcription needs an API key. Set OPENAI_API_KEY")
-		}
-		model := cfg.Model
-		if model == "" {
-			model = "whisper-1"
-		}
-		return &openAICompatible{
-			label: "openai", endpoint: "https://api.openai.com/v1/audio/transcriptions",
-			apiKey: cfg.APIKey, model: model, language: cfg.Language,
-		}, nil
-
-	case "elevenlabs", "eleven":
-		if cfg.APIKey == "" {
-			return nil, fmt.Errorf("elevenlabs transcription needs an API key. Set ELEVENLABS_API_KEY")
-		}
-		model := cfg.Model
-		if model == "" {
-			model = "scribe_v2"
-		}
-		return &elevenLabs{apiKey: cfg.APIKey, model: model, language: cfg.Language}, nil
 	}
 
-	return nil, fmt.Errorf("unknown transcription provider %q. Choose local, groq, openai or elevenlabs", cfg.Provider)
+	return nil, fmt.Errorf("unknown transcription provider %q. Choose local or groq", cfg.Provider)
 }
 
 // httpClient is shared. Transcription of a long voice note is slow, so the
 // timeout is generous rather than the usual few seconds.
 var httpClient = &http.Client{Timeout: 5 * time.Minute}
 
-// ── Groq and OpenAI ──
+// ── Groq ──
 //
-// Groq serves an OpenAI compatible transcription endpoint, so one
-// implementation covers both and only the base URL, key and model differ.
+// Groq serves an OpenAI compatible transcription endpoint.
 
 type openAICompatible struct {
 	label    string
@@ -144,39 +122,11 @@ func (o *openAICompatible) Transcribe(ctx context.Context, audio []byte, filenam
 	return decodeText2(httpClient.Do(req))(o.label)
 }
 
-// ── ElevenLabs ──
-
-type elevenLabs struct {
-	apiKey   string
-	model    string
-	language string
-}
-
-func (e *elevenLabs) Name() string { return "elevenlabs/" + e.model }
-
-func (e *elevenLabs) Transcribe(ctx context.Context, audio []byte, filename string) (string, error) {
-	fields := map[string]string{"model_id": e.model}
-	if e.language != "" {
-		fields["language_code"] = e.language
-	}
-
-	body, contentType, err := multipartAudio(audio, filename, "file", fields)
-	if err != nil {
-		return "", err
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		"https://api.elevenlabs.io/v1/speech-to-text", body)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Authorization", "Bearer "+e.apiKey)
-	req.Header.Set("Content-Type", contentType)
-
-	return decodeText2(httpClient.Do(req))("elevenlabs")
-}
-
 // ── Local whisper ──
+//
+// The openai-whisper command line. It decodes the Ogg Opus voice note with
+// ffmpeg and downloads its model on first use into $XDG_CACHE_HOME/whisper,
+// so under systemd that variable must point somewhere writable.
 
 type localWhisper struct {
 	binary   string
@@ -257,8 +207,8 @@ func multipartAudio(audio []byte, filename, fileField string, fields map[string]
 	return &buf, w.FormDataContentType(), nil
 }
 
-// decodeText reads the {"text": "..."} response every one of these providers
-// returns, and turns a failure into something a person can act on.
+// decodeText reads the {"text": "..."} response and turns a failure into
+// something a person can act on.
 func decodeText(resp *http.Response, err error, label string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%s request failed: %w", label, err)
@@ -289,23 +239,10 @@ func decodeText(resp *http.Response, err error, label string) (string, error) {
 	}
 
 	var out struct {
-		Text        string `json:"text"`
-		Transcripts []struct {
-			Text string `json:"text"`
-		} `json:"transcripts"`
+		Text string `json:"text"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return "", fmt.Errorf("%s returned unreadable JSON: %w", label, err)
-	}
-
-	if out.Text == "" && len(out.Transcripts) > 0 {
-		parts := make([]string, 0, len(out.Transcripts))
-		for _, t := range out.Transcripts {
-			if t.Text != "" {
-				parts = append(parts, t.Text)
-			}
-		}
-		return strings.TrimSpace(strings.Join(parts, "\n")), nil
 	}
 	return strings.TrimSpace(out.Text), nil
 }

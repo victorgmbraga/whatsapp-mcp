@@ -32,49 +32,38 @@ import (
 // version is overridden at release time with -ldflags.
 var version = "dev"
 
-const usage = `whatsapp-mcp - a read-only WhatsApp MCP server for AI agents
+const usage = `whatsapp-mcp - a read-only WhatsApp MCP server for a local agent
 
 Usage:
-  whatsapp-mcp [flags]          Link if needed, then serve MCP over stdio
+  whatsapp-mcp [flags]          Link if needed, then serve MCP over HTTP
   whatsapp-mcp login            Link this device and exit
   whatsapp-mcp version          Print the version
 
 Flags:
   --data-dir PATH     Where the session and message database live
                       (default: ~/.whatsapp-mcp)
+  --http ADDR         Loopback address to listen on (default 127.0.0.1:8787).
+                      Anything that is not loopback is refused
+  --token-file PATH   File holding the bearer token the agent must present.
+                      Required to serve. A file rather than a flag, because
+                      every user on the machine can read a process's flags.
+                      Under systemd, pass it with LoadCredential
   --debug             Verbose WhatsApp protocol logging on stderr
   --device-name NAME  What shows under Linked Devices on your phone.
                       Default "WhatsApp MCP". Only applied when pairing, so
                       changing it means unlinking and pairing again
 
-Remote access (for claude.ai, ChatGPT, and any client that needs a URL):
-  --http ADDR         Serve MCP over HTTP instead of stdio, for example
-                      127.0.0.1:8765. Binds to loopback unless you say
-                      otherwise
-  --token TOKEN       Bearer token clients must present. One is generated and
-                      printed if you do not supply it. Serving without a token
-                      is refused
-  --public-host HOST  The hostname a reverse proxy reaches this on. Required
-                      behind a proxy, and it is what keeps that safe: only
-                      this exact Host header is answered
-
 Transcription (optional, off by default):
-  --transcribe NAME   local, groq, openai or elevenlabs. Turns voice notes
-                      into searchable text
+  --transcribe NAME   local or groq. Turns voice notes into searchable text
   --transcribe-model  Override the provider's default model
-  --transcribe-lang   ISO-639-1 hint such as es. Omit to auto detect, which
+  --transcribe-lang   ISO-639-1 hint such as pt. Omit to auto detect, which
                       is what you want for mixed languages
 
-  API keys are read from the environment, never from flags, so they do not
-  end up in your shell history or your client's config file:
-    GROQ_API_KEY, OPENAI_API_KEY, ELEVENLABS_API_KEY
-
-  local uses a whisper binary on your PATH and sends nothing anywhere.
+  groq reads GROQ_API_KEY from the environment, never from a flag.
+  local runs the openai-whisper command, which needs ffmpeg, and sends
+  nothing anywhere.
 
 This server cannot send messages. There is no flag to turn that on.
-
-Everything is written to stderr. Stdout carries the MCP protocol and must stay
-clean, so never redirect stderr into stdout.
 
 Docs: https://github.com/victorgmbraga/whatsapp-mcp
 `
@@ -99,10 +88,9 @@ func run() error {
 	dataDir := fs.String("data-dir", defaultDir, "where session and history live")
 	debug := fs.Bool("debug", false, "verbose protocol logging")
 	deviceName := fs.String("device-name", "WhatsApp MCP", "name shown under Linked Devices on your phone")
-	httpAddr := fs.String("http", "", "serve MCP over HTTP at this address instead of stdio")
-	httpToken := fs.String("token", "", "bearer token for the HTTP transport")
-	publicHost := fs.String("public-host", "", "hostname a reverse proxy reaches this on, for example whatsapp.example.com")
-	sttProvider := fs.String("transcribe", "", "local, groq, openai or elevenlabs")
+	httpAddr := fs.String("http", "127.0.0.1:8787", "loopback address to listen on")
+	tokenFile := fs.String("token-file", "", "file holding the bearer token")
+	sttProvider := fs.String("transcribe", "", "local or groq")
 	sttModel := fs.String("transcribe-model", "", "override the provider default model")
 	sttLang := fs.String("transcribe-lang", "", "ISO-639-1 language hint")
 
@@ -122,7 +110,7 @@ func run() error {
 	case "version":
 		fmt.Println(version)
 		return nil
-	case "", "login", "serve":
+	case "", "login":
 		// handled below
 	default:
 		fs.Usage()
@@ -131,6 +119,19 @@ func run() error {
 
 	if *dataDir == "" {
 		return fmt.Errorf("could not determine a home directory, pass --data-dir")
+	}
+
+	// Check everything serving needs before touching WhatsApp, so a bad
+	// config fails at once instead of after a connection is made.
+	var token string
+	if command == "" {
+		var err error
+		if token, err = readToken(*tokenFile); err != nil {
+			return err
+		}
+		if err := mcpserver.RequireLoopback(*httpAddr); err != nil {
+			return err
+		}
 	}
 
 	// Ctrl-C and SIGTERM unwind cleanly so the session is not left half open.
@@ -145,7 +146,7 @@ func run() error {
 
 	stt, err := transcribe.New(transcribe.Config{
 		Provider: *sttProvider,
-		APIKey:   transcriptionKey(*sttProvider),
+		APIKey:   os.Getenv("GROQ_API_KEY"),
 		Model:    *sttModel,
 		Language: *sttLang,
 	})
@@ -169,12 +170,18 @@ func run() error {
 	}
 	defer client.Disconnect()
 
+	// A service must not sit drawing QR codes into its log. Pairing is done
+	// once, by hand, with the login command.
+	if command == "" && !client.Status().Paired {
+		return fmt.Errorf("not linked to WhatsApp yet. Run the login command first, as the same user and with the same --data-dir")
+	}
+
 	if err := client.Connect(ctx); err != nil {
 		return err
 	}
 
 	if command == "login" {
-		fmt.Fprintln(os.Stderr, "Linked. You can now add this server to your AI client.")
+		fmt.Fprintln(os.Stderr, "Linked. Start the service now.")
 		return nil
 	}
 
@@ -182,35 +189,43 @@ func run() error {
 	fmt.Fprintln(os.Stderr, "Read-only. This server cannot send messages.")
 
 	srv := mcpserver.New(mcpserver.Deps{Store: st, Client: client})
+	return serveHTTP(ctx, srv, *httpAddr, token)
+}
 
-	if *httpAddr != "" {
-		return serveHTTP(ctx, srv, *httpAddr, *httpToken, *publicHost)
+// readToken loads the bearer token from a file.
+//
+// A flag would be visible to every user on the machine through ps, and so
+// would the token. A file readable by others is refused for the same reason.
+func readToken(path string) (string, error) {
+	if path == "" {
+		return "", fmt.Errorf("serving needs --token-file: a file holding the bearer token the agent presents")
 	}
-
-	fmt.Fprintln(os.Stderr, "MCP server ready on stdio.")
-	return srv.Run(ctx, &mcp.StdioTransport{})
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("token file: %w", err)
+	}
+	if info.Mode().Perm()&0o004 != 0 {
+		return "", fmt.Errorf("token file %s is readable by every user on this machine. chmod o-r it", path)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("token file: %w", err)
+	}
+	token := strings.TrimSpace(string(raw))
+	if len(token) < 32 {
+		return "", fmt.Errorf("token in %s is too short to resist guessing; use at least 32 characters", path)
+	}
+	return token, nil
 }
 
 // serveHTTP runs the streamable HTTP transport and shuts down cleanly on
 // signal, so the WhatsApp session is not left half open.
-func serveHTTP(ctx context.Context, srv *mcp.Server, addr, token, publicHost string) error {
-	if strings.TrimSpace(token) == "" {
-		generated, err := mcpserver.NewToken()
-		if err != nil {
-			return err
-		}
-		token = generated
-		fmt.Fprintf(os.Stderr, "\nGenerated a bearer token for this session:\n\n  %s\n\nPass --token to keep the same one across restarts.\n", token)
-	}
-
-	httpSrv, err := mcpserver.HTTPServer(srv, addr, token, publicHost)
+func serveHTTP(ctx context.Context, srv *mcp.Server, addr, token string) error {
+	httpSrv, err := mcpserver.HTTPServer(srv, addr, token)
 	if err != nil {
 		return err
 	}
 
-	if !strings.HasPrefix(addr, "127.0.0.1") && !strings.HasPrefix(addr, "localhost") {
-		fmt.Fprintf(os.Stderr, "\nWarning: %s is not loopback, so this is reachable from your network.\n", addr)
-	}
 	fmt.Fprintf(os.Stderr, "MCP server ready on http://%s\n", addr)
 
 	errCh := make(chan error, 1)
@@ -230,29 +245,23 @@ func serveHTTP(ctx context.Context, srv *mcp.Server, addr, token, publicHost str
 	}
 }
 
-// transcriptionKey reads the provider's key from the environment. Keys are
-// never taken as flags, because a flag ends up in shell history and in the
-// client config file that launches this process.
-func transcriptionKey(provider string) string {
-	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case "groq":
-		return os.Getenv("GROQ_API_KEY")
-	case "openai":
-		return os.Getenv("OPENAI_API_KEY")
-	case "elevenlabs", "eleven":
-		return os.Getenv("ELEVENLABS_API_KEY")
-	}
-	return ""
-}
-
-// removedFlags were how sending, spoken replies and auto-reply were switched
-// on. That code is gone, so these are refused by name rather than with the flag
+// removedFlags are refused by name with the reason, rather than with the flag
 // package's generic "not defined", which would read like a typo to fix.
-var removedFlags = []string{
-	"allow-send", "send-to", "rate-limit", "send-dir",
-	"voice", "voice-id",
-	"agent-chat", "agent-command", "agent-args", "agent-dir",
-}
+var removedFlags = func() map[string]string {
+	const readOnly = "This server is read-only and cannot send messages"
+	m := map[string]string{
+		"token":       "Put the token in a file and pass --token-file, so it does not show up in ps",
+		"public-host": "The server only listens on loopback for an agent on this machine",
+	}
+	for _, f := range []string{
+		"allow-send", "send-to", "rate-limit", "send-dir",
+		"voice", "voice-id",
+		"agent-chat", "agent-command", "agent-args", "agent-dir",
+	} {
+		m[f] = readOnly
+	}
+	return m
+}()
 
 func refuseRemovedFlags(args []string) error {
 	for _, arg := range args {
@@ -263,10 +272,8 @@ func refuseRemovedFlags(args []string) error {
 			continue
 		}
 		name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
-		for _, removed := range removedFlags {
-			if name == removed {
-				return fmt.Errorf("--%s was removed. This server is read-only and cannot send messages; drop the flag from your client config", removed)
-			}
+		if reason, ok := removedFlags[name]; ok {
+			return fmt.Errorf("--%s was removed. %s", name, reason)
 		}
 	}
 	return nil
