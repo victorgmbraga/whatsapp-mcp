@@ -25,7 +25,7 @@ func TestNoCodePathWritesToWhatsApp(t *testing.T) {
 		}
 		if d.IsDir() {
 			switch d.Name() {
-			case ".git", "node_modules", "npm", "npm-platform", "dist":
+			case ".git", "node_modules", "dist":
 				return filepath.SkipDir
 			}
 			return nil

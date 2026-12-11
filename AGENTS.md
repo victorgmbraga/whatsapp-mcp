@@ -5,9 +5,10 @@ For agents editing this repository. Users read the README.
 ## What this is
 
 A Go binary that links to WhatsApp as a companion device, the same protocol
-WhatsApp Web uses, and exposes its history over MCP, read-only. It is distributed through
-npm as a platform-specific wrapper, so a reader installs it with `npx` and never
-sees Go.
+WhatsApp Web uses, and exposes its history over MCP, read-only. It is distributed
+as prebuilt binaries on GitHub Releases, with a `SHA256SUMS` file, or built with
+`go install`. There is no npm package: the old one downloaded the upstream
+author's binaries, which can still send.
 
 ```
 cmd/whatsapp-mcp/     entry point
@@ -15,7 +16,7 @@ internal/wa/          the WhatsApp client and media handling
 internal/mcpserver/   tool registration
 internal/store/       local message history
 internal/transcribe/  voice note transcription, optional
-npm/                  the wrapper published to npm
+deploy/               systemd install script for a server
 ```
 
 ## Non-negotiables
@@ -42,6 +43,11 @@ changes. When a user wants a reply, the model drafts it and the user sends it.
 fails if any whatsmeow write call appears in the source, and
 `internal/mcpserver/server_test.go` fails if a tool outside the six known reads
 is registered. Do not loosen either to make a change pass.
+
+**Releases come only from this repository.** Pushing a `v*` tag runs
+`.github/workflows/release.yml`, which tests, builds every target and publishes
+the archives with checksums. Do not point any install path, script or doc at
+another repository's binaries or module path.
 
 ## Before claiming it works
 

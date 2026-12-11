@@ -10,8 +10,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/thenavidm/whatsapp-mcp/internal/store"
-	"github.com/thenavidm/whatsapp-mcp/internal/wa"
+	"github.com/victorgmbraga/whatsapp-mcp/internal/store"
+	"github.com/victorgmbraga/whatsapp-mcp/internal/wa"
 )
 
 type fakeWA struct{}

@@ -24,8 +24,8 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
-	"github.com/thenavidm/whatsapp-mcp/internal/store"
-	"github.com/thenavidm/whatsapp-mcp/internal/transcribe"
+	"github.com/victorgmbraga/whatsapp-mcp/internal/store"
+	"github.com/victorgmbraga/whatsapp-mcp/internal/transcribe"
 )
 
 // How much backlog to ask WhatsApp for during pairing. The defaults deliver

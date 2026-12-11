@@ -16,48 +16,44 @@ jobs:
         with:
           go-version: stable
 
+      # Nothing ships that the suite has not passed.
+      - run: go test ./...
+
       # Pure Go, no cgo, so every target builds from one machine.
+      #
+      # Unix builds go in a tar.gz rather than a bare gzip, because tar keeps
+      # the executable bit and a bare gzip loses it. Windows gets a zip, which
+      # it can open without extra tools.
       - name: Build every target
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          mkdir -p dist
+          mkdir -p dist build
           for t in darwin_arm64 darwin_amd64 linux_amd64 linux_arm64 windows_amd64; do
             GOOS="${t%%_*}"; GOARCH="${t##*_}"
             EXT=""; [ "$GOOS" = "windows" ] && EXT=".exe"
+            rm -rf build/*
             CGO_ENABLED=0 GOOS=$GOOS GOARCH=$GOARCH \
-              go build -ldflags "-s -w -X main.version=$VERSION" \
-              -o "dist/whatsapp-mcp$EXT" ./cmd/whatsapp-mcp
-            gzip -c "dist/whatsapp-mcp$EXT" > "dist/whatsapp-mcp_$t.gz"
-            rm -f "dist/whatsapp-mcp$EXT"
+              go build -trimpath -ldflags "-s -w -X main.version=$VERSION" \
+              -o "build/whatsapp-mcp$EXT" ./cmd/whatsapp-mcp
+            if [ "$GOOS" = "windows" ]; then
+              (cd build && zip -q "../dist/whatsapp-mcp_$t.zip" "whatsapp-mcp$EXT")
+            else
+              tar -C build -czf "dist/whatsapp-mcp_$t.tar.gz" "whatsapp-mcp$EXT"
+            fi
           done
-          ls -la dist
+
+      # Published next to the binaries so a download can be checked before it
+      # is run. The README shows how.
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum whatsapp-mcp_* > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Publish the release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.gz
+          files: |
+            dist/whatsapp-mcp_*
+            dist/SHA256SUMS
           generate_release_notes: true
-
-  npm:
-    needs: release
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org
-
-      # The version has to match the tag, or postinstall downloads a release
-      # that does not exist.
-      - name: Match the package version to the tag
-        working-directory: npm
-        run: npm version "${GITHUB_REF_NAME#v}" --no-git-tag-version --allow-same-version
-
-      - name: Publish
-        working-directory: npm
-        run: |
-          cp ../LICENSE ../README.md .
-          npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
