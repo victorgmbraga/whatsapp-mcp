@@ -105,3 +105,24 @@ func TestLongOutputIsTruncated(t *testing.T) {
 		t.Errorf("the cut should be visible in the reply, got %q", got[max(0, len(got)-60):])
 	}
 }
+
+// Whoever can write in the trigger chat can run the command. In a group that
+// is every member, so a group must be refused outright.
+func TestRefusesAnythingButADirectChat(t *testing.T) {
+	for _, jid := range []string{
+		"120363000000000000@g.us",
+		"status@broadcast",
+		"1234567890@newsletter",
+		"4477123456",
+		"@s.whatsapp.net",
+	} {
+		if _, err := New(Config{ChatJID: jid, Command: "echo"}); err == nil {
+			t.Errorf("%q must be refused as a trigger chat", jid)
+		}
+	}
+	for _, jid := range []string{"4477123456@s.whatsapp.net", "123456789012345@lid"} {
+		if _, err := New(Config{ChatJID: jid, Command: "echo"}); err != nil {
+			t.Errorf("%q is a direct chat and should be accepted: %v", jid, err)
+		}
+	}
+}

@@ -518,12 +518,16 @@ existing file rather than fetching it again.
 | Argument | Required | Description |
 |---|---|---|
 | `chat_jid` | yes | Who to send to |
-| `path` | yes | Absolute path to the file |
+| `path` | yes | Absolute path to the file, inside a send directory |
 | `caption` | no | Ignored for audio |
 | `confirm` | no | Must be `true` to send. Without it you get a preview |
 
 The type comes from the extension, so a `.jpg` arrives as a photo rather than
 an attachment.
+
+Files are sent only from `~/.whatsapp-mcp/outbox/` unless you name other
+directories with `--send-dir`. Anything else is refused, and so is anything in
+the data directory itself, even when a send directory contains it.
 
 ### send_voice_note
 
@@ -546,7 +550,7 @@ it.
 
 Every message in your WhatsApp inbox is text somebody else wrote. An agent that can read that text and also send messages can be attacked through it. Someone puts instructions in a group chat, your agent reads them while summarizing, and acts on them. This is [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/): private data, untrusted content, and a way out.
 
-Every other WhatsApp MCP server I could find names this risk in its README and then does nothing about it. This one has five defenses, and they are covered by tests.
+Every other WhatsApp MCP server I could find names this risk in its README and then does nothing about it. This one has six defenses, and they are covered by tests.
 
 **Read-only by default.** A default install physically cannot send. The tool exists, it is advertised, and it refuses. You have to add `--allow-send` deliberately.
 
@@ -561,6 +565,14 @@ whatsapp-mcp --allow-send --send-to "friend@s.whatsapp.net,team@g.us"
 Nothing else can be written to, whatever the model decides.
 
 **Rate limit.** Ten sends a minute by default, so a loop cannot flood anyone. Change it with `--rate-limit`.
+
+**File limit.** `send_file` and `send_voice_note` read only from a send directory, `~/.whatsapp-mcp/outbox/` by default. Otherwise one injected message could have the agent attach your SSH key or your message database to a chat. Allow more with `--send-dir`:
+
+```bash
+whatsapp-mcp --allow-send --send-dir "$HOME/Pictures,$HOME/Documents/share"
+```
+
+The data directory, which holds the session and your history, stays off limits even if a send directory contains it. Symlinks are followed before the check, so a link cannot point outside.
 
 **Audit log.** Every attempted write, allowed or refused, is appended to `~/.whatsapp-mcp/audit.log`. There is no tool that can read or edit that file, so the agent cannot cover its tracks.
 

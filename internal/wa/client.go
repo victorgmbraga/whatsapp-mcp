@@ -373,7 +373,11 @@ func (c *Client) onMessage(ctx context.Context, evt *events.Message) {
 	// Only inbound messages trigger it. Without that check, the reply we send
 	// arrives back through this same handler and triggers another reply, and
 	// the two sides talk to each other forever.
-	shouldAnswer := !evt.Info.IsFromMe && c.responder.Handles(chatJID)
+	//
+	// Groups never trigger it either. The responder already refuses a group
+	// as its chat, and this holds even if that check were bypassed: in a
+	// group, every member could run the command.
+	shouldAnswer := !evt.Info.IsFromMe && !evt.Info.IsGroup && c.responder.Handles(chatJID)
 
 	switch {
 	case isVoice && c.stt != nil:

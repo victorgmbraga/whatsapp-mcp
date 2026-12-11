@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -56,6 +57,11 @@ func (f *fakeWA) SendVoiceNote(_ context.Context, chatJID, path string) (string,
 // in-memory transport, so these tests exercise the actual protocol.
 func session(t *testing.T, allowSend bool, allowlist ...string) (*mcp.ClientSession, *fakeWA, *store.Store) {
 	t.Helper()
+	return sessionWith(t, safety.Config{AllowSend: allowSend, Allowlist: allowlist})
+}
+
+func sessionWith(t *testing.T, cfg safety.Config) (*mcp.ClientSession, *fakeWA, *store.Store) {
+	t.Helper()
 	ctx := context.Background()
 
 	st, err := store.Open(filepath.Join(t.TempDir(), "m.db"))
@@ -64,11 +70,8 @@ func session(t *testing.T, allowSend bool, allowlist ...string) (*mcp.ClientSess
 	}
 	t.Cleanup(func() { st.Close() })
 
-	guard, err := safety.New(safety.Config{
-		AllowSend: allowSend,
-		Allowlist: allowlist,
-		AuditPath: filepath.Join(t.TempDir(), "audit.log"),
-	})
+	cfg.AuditPath = filepath.Join(t.TempDir(), "audit.log")
+	guard, err := safety.New(cfg)
 	if err != nil {
 		t.Fatalf("guard: %v", err)
 	}
@@ -329,5 +332,71 @@ func TestSendAudioRejectsBadBase64(t *testing.T) {
 	})
 	if !res.IsError {
 		t.Fatal("invalid base64 should be an error, not a silent failure")
+	}
+}
+
+// send_file reads a path the model chose. Only files inside a send directory
+// may leave the machine, or one injected message could mail out a private key.
+func TestSendFileStaysInsideTheSendDirectory(t *testing.T) {
+	base := t.TempDir()
+	outbox := filepath.Join(base, "outbox")
+	if err := os.MkdirAll(outbox, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	photo := filepath.Join(outbox, "photo.jpg")
+	secret := filepath.Join(base, "id_ed25519")
+	for _, p := range []string{photo, secret} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cs, fake, _ := sessionWith(t, safety.Config{AllowSend: true, FileRoots: []string{outbox}})
+
+	for _, tool := range []string{"send_file", "send_voice_note"} {
+		for _, confirm := range []bool{false, true} {
+			res := call(t, cs, tool, map[string]any{
+				"chat_jid": "a@s.whatsapp.net", "path": secret, "confirm": confirm,
+			})
+			if !res.IsError {
+				t.Errorf("%s (confirm=%v) must refuse a file outside the send directory", tool, confirm)
+			}
+		}
+	}
+	if len(fake.sent) != 0 {
+		t.Fatalf("nothing should have been sent, got %v", fake.sent)
+	}
+
+	res := call(t, cs, "send_file", map[string]any{
+		"chat_jid": "a@s.whatsapp.net", "path": photo, "confirm": true,
+	})
+	if res.IsError {
+		t.Fatal("a file inside the send directory should be sent")
+	}
+	if len(fake.sent) != 1 {
+		t.Fatalf("want exactly 1 send, got %v", fake.sent)
+	}
+}
+
+// A preview must not spend the rate limit, and confirmed sends must stop at it.
+func TestPreviewsDoNotSpendTheRateLimit(t *testing.T) {
+	cs, fake, _ := sessionWith(t, safety.Config{AllowSend: true, PerMinute: 2})
+
+	for range 5 {
+		res := call(t, cs, "send_message", map[string]any{"chat_jid": "a@s.whatsapp.net", "text": "hi"})
+		if res.IsError {
+			t.Fatal("previews should never hit the limit")
+		}
+	}
+	for i := range 3 {
+		res := call(t, cs, "send_message", map[string]any{
+			"chat_jid": "a@s.whatsapp.net", "text": "hi", "confirm": true,
+		})
+		if want := i >= 2; res.IsError != want {
+			t.Errorf("send %d: want error %v, got %v", i+1, want, res.IsError)
+		}
+	}
+	if len(fake.sent) != 2 {
+		t.Fatalf("want 2 sends through a limit of 2, got %v", fake.sent)
 	}
 }

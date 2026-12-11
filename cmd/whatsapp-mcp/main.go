@@ -48,6 +48,11 @@ Flags:
   --send-to JIDS      Comma separated chat ids that may receive messages.
                       Any chat is allowed if this is not set
   --rate-limit N      Maximum sends per minute (default 10)
+  --send-dir DIRS     Comma separated directories send_file and
+                      send_voice_note may read from (default: the outbox
+                      folder in the data directory). Files anywhere else,
+                      and the session and history in the data directory,
+                      are refused
   --debug             Verbose WhatsApp protocol logging on stderr
   --device-name NAME  What shows under Linked Devices on your phone.
                       Default "WhatsApp MCP". Only applied when pairing, so
@@ -95,7 +100,8 @@ Auto-reply (optional, off by default):
     --agent-chat 4477123456@s.whatsapp.net --agent-command claude --agent-args "-p"
 
   Whoever can message that chat can run that command on this machine. Point it
-  at a chat you control, and nothing else.
+  at a chat you control, and nothing else. Groups are refused, because every
+  member of a group could run it.
 
 Everything is written to stderr. Stdout carries the MCP protocol and must stay
 clean, so never redirect stderr into stdout.
@@ -124,6 +130,7 @@ func run() error {
 	allowSend := fs.Bool("allow-send", false, "permit sending messages")
 	sendTo := fs.String("send-to", "", "comma separated chat ids allowed to receive")
 	rateLimit := fs.Int("rate-limit", 10, "maximum sends per minute")
+	sendDir := fs.String("send-dir", "", "comma separated directories files may be sent from")
 	debug := fs.Bool("debug", false, "verbose protocol logging")
 	deviceName := fs.String("device-name", "WhatsApp MCP", "name shown under Linked Devices on your phone")
 	httpAddr := fs.String("http", "", "serve MCP over HTTP at this address instead of stdio")
@@ -173,11 +180,24 @@ func run() error {
 	}
 	defer st.Close()
 
+	// Files are sent only from chosen directories. The default is an outbox
+	// inside the data directory, created here so it exists to be filled.
+	fileRoots := splitList(*sendDir)
+	if len(fileRoots) == 0 && *allowSend {
+		outbox := filepath.Join(*dataDir, "outbox")
+		if err := os.MkdirAll(outbox, 0o700); err != nil {
+			return fmt.Errorf("create outbox: %w", err)
+		}
+		fileRoots = []string{outbox}
+	}
+
 	guard, err := safety.New(safety.Config{
 		AllowSend: *allowSend,
 		Allowlist: splitList(*sendTo),
 		PerMinute: *rateLimit,
 		AuditPath: filepath.Join(*dataDir, "audit.log"),
+		FileRoots: fileRoots,
+		DataDir:   *dataDir,
 	})
 	if err != nil {
 		return err
@@ -255,6 +275,7 @@ func run() error {
 		fmt.Fprintln(os.Stderr, "Running read-only. Pass --allow-send to permit sending.")
 	} else {
 		fmt.Fprintln(os.Stderr, "Sending is enabled. Every write is recorded in audit.log.")
+		fmt.Fprintf(os.Stderr, "Files can be sent from: %s\n", strings.Join(fileRoots, ", "))
 	}
 
 	mcpserver.Version = version

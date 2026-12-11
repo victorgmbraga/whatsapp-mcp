@@ -6,6 +6,32 @@
 
 ---
 
+## Unreleased
+
+### Security
+
+- `send_file` and `send_voice_note` read only from a send directory:
+  `outbox/` in the data directory by default, or the directories passed to the
+  new `--send-dir`. The data directory itself is always refused, and symlinks
+  are resolved before the check. Before this, a model with sending enabled
+  could attach any file the process could read.
+- `--agent-chat` refuses groups, broadcast lists and channels, and a group
+  message never triggers an auto-reply. In a group, every member could run the
+  command.
+- The rate limit takes its slot in the same step as the check. Concurrent sends
+  could all pass the check before any was counted.
+
+### Fixes
+
+- Downloaded attachments are named after their message id as well as their
+  original name, so two files called `invoice.pdf` in one chat no longer
+  overwrite each other.
+- Removed `safety.Untrusted`, which claimed to mark text as untrusted but
+  returned it unchanged and was never called. The untrusted-content note on
+  results is what does that.
+
+---
+
 ## 0.1.0
 
 First release.
