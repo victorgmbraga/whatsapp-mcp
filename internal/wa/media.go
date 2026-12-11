@@ -84,11 +84,7 @@ func (c *Client) DownloadMedia(ctx context.Context, chatJID, messageID string) (
 		return "", err
 	}
 
-	name := m.Filename
-	if name == "" {
-		name = messageID + extensionFor(m.MediaType)
-	}
-	path := filepath.Join(dir, sanitise(name))
+	path := filepath.Join(dir, mediaFileName(messageID, m.Filename, m.MediaType))
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		return "", err
 	}
@@ -290,6 +286,19 @@ func extensionFor(mediaType string) string {
 		return ".ogg"
 	}
 	return ".bin"
+}
+
+// mediaFileName names a downloaded attachment.
+//
+// The message id is always part of it. Two documents both called invoice.pdf
+// in one chat used to land on the same path, so the second download overwrote
+// the first and the first message then pointed at the wrong file. The
+// original name is kept after the id, because it is what a person recognises.
+func mediaFileName(messageID, filename, mediaType string) string {
+	if filename == "" {
+		return sanitise(messageID + extensionFor(mediaType))
+	}
+	return sanitise(messageID + "_" + filename)
 }
 
 // sanitise keeps a filename safe to join onto a path.

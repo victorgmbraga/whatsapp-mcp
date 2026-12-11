@@ -28,7 +28,7 @@ this exposure. Most name it in a README and stop there.
 
 ## What actually stops it
 
-Five defenses, each covered by tests.
+Six defenses, each covered by tests.
 
 **Read-only by default.** A default install physically cannot send. The tool
 exists, is advertised, and refuses. Sending needs `--allow-send`, passed
@@ -42,6 +42,14 @@ goes out, so an injected instruction has to survive you reading the preview.
 reachable, whatever the model decides.
 
 **Rate limit.** Ten sends a minute by default, so a loop cannot flood anyone.
+The slot is taken in the same step as the check, so concurrent calls cannot
+all slip past it.
+
+**File limit.** `send_file` and `send_voice_note` read only from a send
+directory, `outbox/` in the data directory unless `--send-dir` names others.
+The model chooses the path, so without this one injected message could attach
+a private key or `messages.db` to a chat. The data directory stays refused even
+when a send directory contains it, and symlinks are resolved before the check.
 
 **Audit log.** Every attempted write, allowed or refused, appends to
 `audit.log`. No tool can read or edit that file, so the agent cannot cover its
@@ -77,6 +85,11 @@ be tested without exposing the token.
 All of it under a directory created mode 700.
 
 Nothing is uploaded by this software. No telemetry, no phone home.
+
+**Auto-reply.** `--agent-chat` runs a command for every message in one chat,
+so whoever can write there can run it. Only a one-to-one chat is accepted.
+Groups, broadcast lists and channels are refused, because in a group every
+member could run the command.
 
 Two exceptions you opt into explicitly:
 

@@ -292,6 +292,9 @@ func registerSendMessage(s *mcp.Server, d Deps) {
 			}, nil
 		}
 
+		if err := reserve(d.Guard, in.ChatJID, in.Text); err != nil {
+			return nil, sendMessageOut{}, err
+		}
 		id, err := d.Client.SendText(ctx, in.ChatJID, in.Text)
 		d.Guard.RecordSend(in.ChatJID, in.Text, err)
 		if err != nil {
@@ -339,7 +342,7 @@ func registerDownloadMedia(s *mcp.Server, d Deps) {
 
 type sendFileIn struct {
 	ChatJID string `json:"chat_jid" jsonschema:"Who to send to"`
-	Path    string `json:"path" jsonschema:"Absolute path to the file on this machine"`
+	Path    string `json:"path" jsonschema:"Absolute path to the file on this machine, inside a directory the server allows sending from"`
 	Caption string `json:"caption,omitempty" jsonschema:"Optional caption, ignored for audio"`
 	Confirm bool   `json:"confirm,omitempty" jsonschema:"Must be true to actually send. Leave unset to preview"`
 }
@@ -357,21 +360,25 @@ func registerSendFile(s *mcp.Server, d Deps) {
 		Name:  "send_file",
 		Title: "Send a file",
 		Description: "Send an image, video, document or audio file. The type is chosen from the extension, so a .jpg arrives as a photo rather than an attachment. " +
+			"The file must be inside a directory the server allows sending from (--send-dir, by default the outbox folder in the data directory); anything else is refused. " +
 			"Obeys the same guards as send_message: disabled without --allow-send, and previews unless confirm is true.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(true)},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in sendFileIn) (*mcp.CallToolResult, sendFileOut, error) {
 		if in.ChatJID == "" || in.Path == "" {
 			return nil, sendFileOut{}, fmt.Errorf("chat_jid and path are both required")
 		}
-		if err := d.Guard.CanSend(in.ChatJID); err != nil {
-			d.Guard.RecordBlocked(in.ChatJID, in.Path, err)
+		path, err := checkFile(d.Guard, in.ChatJID, in.Path)
+		if err != nil {
 			return nil, sendFileOut{}, err
 		}
 		if !in.Confirm {
 			return nil, sendFileOut{ChatJID: in.ChatJID, Path: in.Path,
 				Note: "Nothing was sent. Call again with confirm set to true."}, nil
 		}
-		id, err := d.Client.SendFile(ctx, in.ChatJID, in.Path, in.Caption)
+		if err := reserve(d.Guard, in.ChatJID, "file: "+in.Path); err != nil {
+			return nil, sendFileOut{}, err
+		}
+		id, err := d.Client.SendFile(ctx, in.ChatJID, path, in.Caption)
 		d.Guard.RecordSend(in.ChatJID, "file: "+in.Path, err)
 		if err != nil {
 			return nil, sendFileOut{}, err
@@ -386,21 +393,24 @@ func registerSendVoiceNote(s *mcp.Server, d Deps) {
 		Name:  "send_voice_note",
 		Title: "Send a voice note",
 		Description: "Send an Ogg Opus file as a playable voice message with a waveform, rather than as a file attachment. " +
-			"Other formats are refused with the exact ffmpeg command to convert. Same send guards as send_message.",
+			"Other formats are refused with the exact ffmpeg command to convert. Same send guards as send_message, and the same directory limit as send_file.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(true)},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in sendFileIn) (*mcp.CallToolResult, sendFileOut, error) {
 		if in.ChatJID == "" || in.Path == "" {
 			return nil, sendFileOut{}, fmt.Errorf("chat_jid and path are both required")
 		}
-		if err := d.Guard.CanSend(in.ChatJID); err != nil {
-			d.Guard.RecordBlocked(in.ChatJID, in.Path, err)
+		path, err := checkFile(d.Guard, in.ChatJID, in.Path)
+		if err != nil {
 			return nil, sendFileOut{}, err
 		}
 		if !in.Confirm {
 			return nil, sendFileOut{ChatJID: in.ChatJID, Path: in.Path,
 				Note: "Nothing was sent. Call again with confirm set to true."}, nil
 		}
-		id, err := d.Client.SendVoiceNote(ctx, in.ChatJID, in.Path)
+		if err := reserve(d.Guard, in.ChatJID, "voice note: "+in.Path); err != nil {
+			return nil, sendFileOut{}, err
+		}
+		id, err := d.Client.SendVoiceNote(ctx, in.ChatJID, path)
 		d.Guard.RecordSend(in.ChatJID, "voice note: "+in.Path, err)
 		if err != nil {
 			return nil, sendFileOut{}, err
@@ -456,6 +466,11 @@ func registerSpeakMessage(s *mcp.Server, d Deps) {
 			}, nil
 		}
 
+		// Reserve before generating, so a rate-limited call costs nothing at
+		// the provider either.
+		if err := reserve(d.Guard, in.ChatJID, "voice: "+in.Text); err != nil {
+			return nil, speakOut{}, err
+		}
 		ogg, err := d.Voice.Speak(ctx, in.Text)
 		if err != nil {
 			d.Guard.RecordBlocked(in.ChatJID, in.Text, err)
@@ -537,6 +552,10 @@ func registerSendAudio(s *mcp.Server, d Deps) {
 			}, nil
 		}
 
+		if err := reserve(d.Guard, in.ChatJID, fmt.Sprintf("inline audio, %d bytes", len(audio))); err != nil {
+			return nil, sendAudioOut{}, err
+		}
+
 		var id string
 		if asVoice {
 			id, err = d.Client.SendVoiceBytes(ctx, in.ChatJID, audio)
@@ -558,6 +577,35 @@ func registerSendAudio(s *mcp.Server, d Deps) {
 			AsVoice: asVoice, MessageID: id, Note: note,
 		}, nil
 	})
+}
+
+// reserve takes a slot in the rate limit immediately before a confirmed send.
+//
+// The CanSend at the top of each write tool only checks, so a preview never
+// uses up the limit. This is the check that counts: it records the slot in
+// the same critical section, so concurrent confirmed calls cannot all pass.
+func reserve(g *safety.Guard, jid, preview string) error {
+	if err := g.Reserve(jid); err != nil {
+		g.RecordBlocked(jid, preview, err)
+		return err
+	}
+	return nil
+}
+
+// checkFile runs the send guard for a tool that reads a file from this
+// machine: first the chat, then the path. It returns the resolved path, which
+// is the one to read.
+func checkFile(g *safety.Guard, jid, path string) (string, error) {
+	if err := g.CanSend(jid); err != nil {
+		g.RecordBlocked(jid, path, err)
+		return "", err
+	}
+	resolved, err := g.CheckFile(path)
+	if err != nil {
+		g.RecordBlocked(jid, path, err)
+		return "", err
+	}
+	return resolved, nil
 }
 
 // isOggOpus reports whether the bytes really are Opus in an Ogg container.

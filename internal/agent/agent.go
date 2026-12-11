@@ -53,6 +53,10 @@ func New(cfg Config) (*Responder, error) {
 	if strings.TrimSpace(cfg.ChatJID) == "" {
 		return nil, nil
 	}
+	if !isDirectChat(cfg.ChatJID) {
+		return nil, fmt.Errorf("auto-reply only answers a one-to-one chat, such as 4477123456@s.whatsapp.net, and %q is not one. "+
+			"In a group, every member could run the command on this machine", cfg.ChatJID)
+	}
 	if strings.TrimSpace(cfg.Command) == "" {
 		return nil, fmt.Errorf("auto-reply needs a command to run. Pass --agent-command")
 	}
@@ -66,6 +70,20 @@ func New(cfg Config) (*Responder, error) {
 		cfg.MaxReply = 4000
 	}
 	return &Responder{cfg: cfg}, nil
+}
+
+// isDirectChat reports whether jid is a one-to-one chat with a person.
+//
+// The trigger chat must be one, because whoever can write in it can run the
+// command. In a direct chat that is one person, the one you chose. In a group
+// it is every member, including people added later by someone else, and a
+// broadcast list or channel is not a conversation at all.
+func isDirectChat(jid string) bool {
+	user, server, ok := strings.Cut(strings.TrimSpace(jid), "@")
+	if !ok || user == "" {
+		return false
+	}
+	return server == "s.whatsapp.net" || server == "lid"
 }
 
 // Handles reports whether this chat is the trigger chat.
