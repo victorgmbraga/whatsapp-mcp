@@ -28,35 +28,24 @@ this exposure. Most name it in a README and stop there.
 
 ## What actually stops it
 
-Six defenses, each covered by tests.
+Removing the way out. This server cannot write to WhatsApp at all: no
+messages, files, voice notes, reactions, edits, deletions or read receipts.
+There is no flag that turns sending on, because the code that would send is
+not in the binary. Earlier sending flags such as `--allow-send` are refused at
+startup by name.
 
-**Read-only by default.** A default install physically cannot send. The tool
-exists, is advertised, and refuses. Sending needs `--allow-send`, passed
-deliberately.
+A test walks the source and fails if any whatsmeow call that writes, such as
+`SendMessage` or `Upload`, appears anywhere outside a test. Every advertised
+tool is annotated read-only, and a second test fails if a tool outside the
+known list of six reads is registered.
 
-**Preview before send.** Even with sending on, the first call returns what
-would be sent without sending it. Only a second call carrying `confirm: true`
-goes out, so an injected instruction has to survive you reading the preview.
+The model is told in the server instructions that it cannot send, so it drafts
+a reply for you rather than promising one. Message text returned to it is also
+labeled as data rather than instructions. That is a mitigation, not a fix.
 
-**Chat allowlist.** `--send-to` limits sending to named chats. Nothing else is
-reachable, whatever the model decides.
-
-**Rate limit.** Ten sends a minute by default, so a loop cannot flood anyone.
-The slot is taken in the same step as the check, so concurrent calls cannot
-all slip past it.
-
-**File limit.** `send_file` and `send_voice_note` read only from a send
-directory, `outbox/` in the data directory unless `--send-dir` names others.
-The model chooses the path, so without this one injected message could attach
-a private key or `messages.db` to a chat. The data directory stays refused even
-when a send directory contains it, and symlinks are resolved before the check.
-
-**Audit log.** Every attempted write, allowed or refused, appends to
-`audit.log`. No tool can read or edit that file, so the agent cannot cover its
-tracks.
-
-Message text returned to the model is also labeled as data rather than
-instructions. That is a mitigation, not a fix.
+What read-only does not cover: anything else your agent can do. If the same
+session can write files, browse or use other tools, an injected message can
+still try to steer those. Read what your agent does with what it reads.
 
 ## The network
 
@@ -79,17 +68,11 @@ be tested without exposing the token.
 |---|---|
 | `messages.db` | Your history and its search index |
 | `session.db` | Companion device keys. **These are credentials** |
-| `audit.log` | Every send attempt |
 | `media/` | Attachments you downloaded |
 
 All of it under a directory created mode 700.
 
 Nothing is uploaded by this software. No telemetry, no phone home.
-
-**Auto-reply.** `--agent-chat` runs a command for every message in one chat,
-so whoever can write there can run it. Only a one-to-one chat is accepted.
-Groups, broadcast lists and channels are refused, because in a group every
-member could run the command.
 
 Two exceptions you opt into explicitly:
 
@@ -111,22 +94,15 @@ families, and a memory cap.
 The session database is a live credential for your WhatsApp account. Anyone
 who reads it can act as you. Treat that box accordingly.
 
-## The optional channel
-
-`channel/` pushes WhatsApp messages into a running Claude Code session. Its
-allowlist gates both directions. Gating only inbound would leave a hole: a
-prompt injection could talk Claude into replying to somebody else.
-
-Anyone whose chat is on that list can push text into a session that has your
-files open. Add only chats you control.
-
 ## What this cannot protect you from
 
-**Prompt injection is not solved.** Read your previews.
+**Prompt injection is not solved.** It cannot make this server send, but it
+can still steer whatever else your agent is able to do.
 
 **WhatsApp can ban your number.** This uses the companion device protocol,
 which WhatsApp does not support for automation. Sending in volume is the
-fastest way to get flagged.
+fastest way to get flagged; this server never sends, but staying connected as
+an unofficial client is still automation.
 
 **A compromised machine is a compromised account.** The session keys sit on
 disk, because they have to.

@@ -8,27 +8,31 @@
 
 ## Unreleased
 
-### Security
+### Breaking: read-only
 
-- `send_file` and `send_voice_note` read only from a send directory:
-  `outbox/` in the data directory by default, or the directories passed to the
-  new `--send-dir`. The data directory itself is always refused, and symlinks
-  are resolved before the check. Before this, a model with sending enabled
-  could attach any file the process could read.
-- `--agent-chat` refuses groups, broadcast lists and channels, and a group
-  message never triggers an auto-reply. In a group, every member could run the
-  command.
-- The rate limit takes its slot in the same step as the check. Concurrent sends
-  could all pass the check before any was counted.
+Sending is gone from the code, not switched off. The server reads your history
+and never writes to WhatsApp.
+
+- Removed the tools `send_message`, `send_file`, `send_voice_note`,
+  `send_audio` and `speak_message`. Six read tools remain.
+- Removed auto-reply (`--agent-chat` and the `--agent-*` flags), spoken
+  replies (`--voice`, `--voice-id`) and the send guard with its flags
+  (`--allow-send`, `--send-to`, `--rate-limit`, `--send-dir`) and audit log.
+  Passing any of these flags now stops startup with an error that says why.
+- Removed the Claude Code channel in `channel/`. It existed to reply in
+  WhatsApp, which needs sending.
+- The server instructions tell the model it cannot send, so it drafts a reply
+  for you instead.
+- A test fails if any whatsmeow call that writes, such as `SendMessage` or
+  `Upload`, appears in the source again.
+
+An existing `audit.log` is left where it is and no longer written.
 
 ### Fixes
 
 - Downloaded attachments are named after their message id as well as their
   original name, so two files called `invoice.pdf` in one chat no longer
   overwrite each other.
-- Removed `safety.Untrusted`, which claimed to mark text as untrusted but
-  returned it unchanged and was never called. The untrusted-content note on
-  results is what does that.
 
 ---
 

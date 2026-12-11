@@ -10,9 +10,6 @@
 *.db-wal
 *.db-shm
 
-# Channel plugin dependencies
-/channel/node_modules/
-
 # macOS
 .DS_Store
 dist/

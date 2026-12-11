@@ -24,10 +24,8 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
-	"github.com/thenavidm/whatsapp-mcp/internal/agent"
 	"github.com/thenavidm/whatsapp-mcp/internal/store"
 	"github.com/thenavidm/whatsapp-mcp/internal/transcribe"
-	"github.com/thenavidm/whatsapp-mcp/internal/voice"
 )
 
 // How much backlog to ask WhatsApp for during pairing. The defaults deliver
@@ -61,12 +59,6 @@ type Client struct {
 	// itself rather than relying on the terminal drawing.
 	qrCodes chan<- string
 
-	// responder, when set, answers messages in one designated chat by itself.
-	responder *agent.Responder
-
-	// speaker, when set, lets an automatic reply come back as a voice note.
-	speaker voice.Speaker
-
 	mu        sync.RWMutex
 	connected bool
 	syncing   bool
@@ -86,10 +78,6 @@ type Options struct {
 	Transcriber transcribe.Transcriber
 	// QRCodes, when set, receives each pairing code as it is issued.
 	QRCodes chan<- string
-	// Responder answers messages in one chat automatically. Optional.
-	Responder *agent.Responder
-	// Speaker lets automatic replies be spoken. Optional.
-	Speaker voice.Speaker
 	// DeviceName is what shows under Linked Devices on the phone. Defaults to
 	// "WhatsApp MCP". WhatsApp shows "Other device" when a client sends
 	// nothing, which is what happens by default.
@@ -160,14 +148,12 @@ func New(ctx context.Context, opts Options) (*Client, error) {
 	}
 
 	c := &Client{
-		wm:        whatsmeow.NewClient(device, logger),
-		st:        opts.Store,
-		out:       out,
-		stt:       opts.Transcriber,
-		dataDir:   opts.DataDir,
-		qrCodes:   opts.QRCodes,
-		responder: opts.Responder,
-		speaker:   opts.Speaker,
+		wm:      whatsmeow.NewClient(device, logger),
+		st:      opts.Store,
+		out:     out,
+		stt:     opts.Transcriber,
+		dataDir: opts.DataDir,
+		qrCodes: opts.QRCodes,
 	}
 	c.wm.AddEventHandler(c.handleEvent)
 	return c, nil
@@ -245,8 +231,6 @@ type Status struct {
 	PushName  string `json:"push_name,omitempty"`
 	// Transcription names the active provider, or is empty when off.
 	Transcription string `json:"transcription,omitempty"`
-	// AutoReply names the command answering one chat, or is empty when off.
-	AutoReply string `json:"auto_reply,omitempty"`
 }
 
 // Status returns the current state of the link.
@@ -257,9 +241,6 @@ func (c *Client) Status() Status {
 	s := Status{Connected: c.connected, Syncing: c.syncing}
 	if c.stt != nil {
 		s.Transcription = c.stt.Name()
-	}
-	if c.responder != nil {
-		s.AutoReply = c.responder.Describe()
 	}
 	if id := c.wm.Store.ID; id != nil {
 		s.Paired = true
@@ -366,51 +347,8 @@ func (c *Client) onMessage(ctx context.Context, evt *events.Message) {
 		LastSeen: evt.Info.Timestamp,
 	})
 
-	isVoice := evt.Message.GetAudioMessage() != nil
-
-	// Answer the designated chat automatically.
-	//
-	// Only inbound messages trigger it. Without that check, the reply we send
-	// arrives back through this same handler and triggers another reply, and
-	// the two sides talk to each other forever.
-	//
-	// Groups never trigger it either. The responder already refuses a group
-	// as its chat, and this holds even if that check were bypassed: in a
-	// group, every member could run the command.
-	shouldAnswer := !evt.Info.IsFromMe && !evt.Info.IsGroup && c.responder.Handles(chatJID)
-
-	switch {
-	case isVoice && c.stt != nil:
-		// Transcribe FIRST, then answer with the words. Running these in
-		// parallel means the agent sees the placeholder "[voice note]" and
-		// replies to that instead of to what was actually said.
-		go func() {
-			text := c.transcribeVoiceNote(evt)
-			if shouldAnswer {
-				if strings.TrimSpace(text) == "" {
-					_, _ = c.SendText(context.Background(), chatJID,
-						"I could not make out that voice note. Could you type it?")
-					return
-				}
-				c.autoReplyWith(chatJID, text, true)
-			}
-		}()
-
-	case isVoice && c.stt == nil && shouldAnswer:
-		// A voice note with no transcription configured cannot be answered,
-		// and saying so is better than replying to a placeholder.
-		go func() {
-			_, _ = c.SendText(context.Background(), chatJID,
-				"I can only read text right now. Transcription is not switched on for voice notes.")
-		}()
-
-	default:
-		if c.stt != nil && isVoice {
-			go c.transcribeVoiceNote(evt)
-		}
-		if shouldAnswer {
-			go c.autoReplyWith(chatJID, sm.Content, false)
-		}
+	if c.stt != nil && evt.Message.GetAudioMessage() != nil {
+		go c.transcribeVoiceNote(evt)
 	}
 
 	if evt.Info.PushName != "" && !evt.Info.IsFromMe {
@@ -649,30 +587,6 @@ func (c *Client) onHistorySync(ctx context.Context, evt *events.HistorySync) {
 	}
 }
 
-// SendText sends a plain text message and returns the new message ID.
-func (c *Client) SendText(ctx context.Context, chatJID, text string) (string, error) {
-	jid, err := types.ParseJID(chatJID)
-	if err != nil {
-		return "", fmt.Errorf("%q is not a valid chat id: %w", chatJID, err)
-	}
-
-	resp, err := c.wm.SendMessage(ctx, jid, &waE2E.Message{Conversation: &text})
-	if err != nil {
-		return "", err
-	}
-
-	// Record our own message immediately so the next read reflects it.
-	_ = c.st.UpsertMessage(ctx, store.StoredMessage{Message: store.Message{
-		ID:        resp.ID,
-		ChatJID:   jid.ToNonAD().String(),
-		Content:   text,
-		Timestamp: resp.Timestamp,
-		IsFromMe:  true,
-		MsgType:   "text",
-	}})
-	return resp.ID, nil
-}
-
 // transcribeVoiceNote downloads a voice note, decrypts it and stores the text.
 //
 // This runs on its own goroutine because transcription of a long note takes
@@ -784,49 +698,4 @@ func isNotAConversation(jid string) bool {
 		return true
 	}
 	return strings.HasSuffix(jid, "@newsletter")
-}
-
-// autoReply runs the configured command and sends its output back.
-//
-// Runs on its own goroutine because a model can take a minute to answer, and
-// blocking here would stall every other message arriving meanwhile.
-func (c *Client) autoReplyWith(chatJID, text string, spoken bool) {
-	if strings.TrimSpace(text) == "" {
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-
-	// Show the typing indicator, so a slow answer looks like thinking rather
-	// than like being ignored.
-	if jid, err := types.ParseJID(chatJID); err == nil {
-		_ = c.wm.SendChatPresence(ctx, jid, types.ChatPresenceComposing, types.ChatPresenceMediaText)
-		defer func() {
-			_ = c.wm.SendChatPresence(ctx, jid, types.ChatPresencePaused, types.ChatPresenceMediaText)
-		}()
-	}
-
-	reply := c.responder.Reply(ctx, text)
-	if strings.TrimSpace(reply) == "" {
-		return
-	}
-
-	// Reply in kind. A voice note deserves a voice note back, and reading a
-	// wall of text after speaking is a worse experience than hearing an
-	// answer. Falls back to text if speech fails, because a written reply
-	// beats silence.
-	if spoken && c.speaker != nil {
-		if ogg, err := c.speaker.Speak(ctx, reply); err == nil {
-			if _, err := c.SendVoiceBytes(ctx, chatJID, ogg); err == nil {
-				return
-			}
-		} else {
-			fmt.Fprintf(c.out, "auto-reply could not speak, falling back to text: %v\n", err)
-		}
-	}
-
-	if _, err := c.SendText(ctx, chatJID, reply); err != nil {
-		fmt.Fprintf(c.out, "auto-reply could not send: %v\n", err)
-	}
 }
