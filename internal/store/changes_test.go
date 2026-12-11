@@ -362,8 +362,10 @@ func TestOldDatabaseIsUpgraded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	if _, err := s.db.Exec(`ALTER TABLE messages DROP COLUMN edited_at`); err != nil {
-		t.Fatalf("make it old: %v", err)
+	for _, col := range []string{"edited_at", "mentions", "view_once", "poll_options"} {
+		if _, err := s.db.Exec(`ALTER TABLE messages DROP COLUMN ` + col); err != nil {
+			t.Fatalf("make it old: %v", err)
+		}
 	}
 	s.Close()
 
@@ -378,5 +380,13 @@ func TestOldDatabaseIsUpgraded(t *testing.T) {
 	var n int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE edited_at > 0`).Scan(&n); err != nil || n != 1 {
 		t.Errorf("want the column added and used, got %d %v", n, err)
+	}
+	m := msg("A2", chat, "@123", time.Now())
+	m.MentionJIDs, m.ViewOnce, m.PollOptions = []string{"123@lid"}, true, []string{"Pizza"}
+	if err := s.UpsertMessage(context.Background(), m); err != nil {
+		t.Fatalf("write on an upgraded database: %v", err)
+	}
+	if _, err := s.ListMessages(context.Background(), MessageFilter{ChatJID: chat}); err != nil {
+		t.Fatalf("read on an upgraded database: %v", err)
 	}
 }

@@ -58,8 +58,9 @@ while it is being linked, and never again. A message the ingest path records
 wrongly stays wrong until the device is unlinked and linked again. So changes
 to `internal/wa/ingest.go` get a test with the shape whatsmeow really
 delivers, for live messages and for history alike; both go through `record`.
-Edits, deletions and reactions name an earlier message and are applied to it,
-never stored as messages of their own.
+Edits, deletions, reactions and poll votes name an earlier message and are
+applied to it, never stored as messages of their own. A view-once attachment is
+never stored, downloaded or transcribed.
 
 **Releases come only from this repository, and only from CI.** Every push to
 `main` that changes the binary runs `.github/workflows/release.yml`: it tests,

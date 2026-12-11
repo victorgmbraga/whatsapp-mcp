@@ -108,7 +108,8 @@ func registerSearchMessages(s *mcp.Server, d Deps) {
 		Title: "Search messages",
 		Description: "Full text search across the whole WhatsApp history, ranked by relevance. Searches message text and voice note transcripts. " +
 			"Returns a highlighted snippet per hit so you can see why it matched without fetching the whole conversation. " +
-			"has_more says whether there were more matches than limit. Deleted messages and reactions are not searched.",
+			"has_more says whether there were more matches than limit. Deleted messages and reactions are not searched. " +
+			"Mentions are searched as written, by number; results show the names.",
 		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in searchMessagesIn) (*mcp.CallToolResult, messagesOut, error) {
 		msgs, more, err := d.Store.Search(ctx, in.Query, in.ChatJID, in.Limit)
@@ -159,7 +160,10 @@ func registerListMessages(s *mcp.Server, d Deps) {
 		Description: "List messages newest first, optionally filtered by chat and time range. Use this to read a conversation in order. Use search_messages when you are looking for something by content. " +
 			"Returns one page at a time: while has_more is true, call again with cursor set to next_cursor. " +
 			"An edited message shows the corrected text with edited true. Deleted messages are left out, as on the phone. " +
-			"A reply carries quoted_id and quoted_text, the start of the message it answers. Reactions are left out unless include_reactions is set.",
+			"A reply carries quoted_id and quoted_text, the start of the message it answers. Reactions are left out unless include_reactions is set. " +
+			"A poll carries poll, its options with the votes and voters for each; votes are never messages of their own. " +
+			"An @-mention shows the person's name in the text where it is known, and mentions lists who was mentioned; a mention left as a number in a LID (…@lid) is an anonymous id, not a phone number. " +
+			"view_once marks a photo, video or voice note sent to be seen once; it cannot be downloaded.",
 		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in listMessagesIn) (*mcp.CallToolResult, listMessagesOut, error) {
 		f := store.MessageFilter{ChatJID: in.ChatJID, Limit: in.Limit, IncludeReactions: in.IncludeReactions}
@@ -333,7 +337,8 @@ func registerDownloadMedia(s *mcp.Server, d Deps) {
 		Title: "Download an attachment",
 		Description: "Fetch and decrypt the image, video, document or audio on a message and return its contents. " +
 			"Images come back as an image, audio as audio, and anything else as an embedded file, up to 8 MB. " +
-			"WhatsApp never delivers the file with the message, only a key and a URL, so attachments are fetched on demand and cached.",
+			"WhatsApp never delivers the file with the message, only a key and a URL, so attachments are fetched on demand and cached. " +
+			"A view-once attachment is never kept and cannot be fetched.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in downloadMediaIn) (*mcp.CallToolResult, downloadMediaOut, error) {
 		if in.ChatJID == "" || in.MessageID == "" {

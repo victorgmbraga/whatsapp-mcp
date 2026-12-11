@@ -50,6 +50,9 @@ type Client struct {
 	// dataDir is where downloaded attachments are written.
 	dataDir string
 
+	// decryptVote reads a poll vote. whatsmeow's, swapped in tests.
+	decryptVote func(context.Context, *events.Message) (*waE2E.PollVoteMessage, error)
+
 	mu        sync.RWMutex
 	connected bool
 	syncing   bool
@@ -143,6 +146,7 @@ func New(ctx context.Context, opts Options) (*Client, error) {
 		stt:     opts.Transcriber,
 		dataDir: opts.DataDir,
 	}
+	c.decryptVote = c.wm.DecryptPollVote
 	c.wm.AddEventHandler(c.handleEvent)
 	return c, nil
 }
@@ -260,6 +264,8 @@ func (c *Client) handleEvent(evt any) {
 		fmt.Fprintln(c.out, "Logged out of WhatsApp. Pair again to reconnect.")
 	case *events.Message:
 		c.onMessage(ctx, v)
+	case *events.UndecryptableMessage:
+		c.onUnavailable(ctx, v)
 	case *events.HistorySync:
 		// One batch can hold thousands of messages, and the 30 second budget
 		// above would cut it off partway and silently lose the rest. History
@@ -334,6 +340,19 @@ func ExtractText(msg *waE2E.Message) string {
 		return ExtractText(e.GetMessage())
 	}
 
+	if p := pollOf(msg); p != nil {
+		return pollText(p)
+	}
+	if r := pollResultOf(msg); r != nil {
+		return pollResultText(r)
+	}
+	if e := msg.GetEventMessage(); e != nil {
+		return eventText(e)
+	}
+	if t := interactiveText(msg); t != "" {
+		return t
+	}
+
 	// A media message with no caption has no text at all, and storing it as an
 	// empty string makes it invisible to a reader: the model sees a message
 	// that appears to say nothing rather than a photo that carried no words.
@@ -360,8 +379,6 @@ func ExtractText(msg *waE2E.Message) string {
 		return "[contact card]"
 	case msg.GetContactsArrayMessage() != nil:
 		return "[contact cards]"
-	case msg.GetPollCreationMessageV3() != nil:
-		return "[poll]"
 	case msg.GetPollUpdateMessage() != nil:
 		return "[poll vote]"
 	case msg.GetGroupInviteMessage() != nil:
@@ -370,10 +387,8 @@ func ExtractText(msg *waE2E.Message) string {
 		return "[product]"
 	case msg.GetOrderMessage() != nil:
 		return "[order]"
-	case msg.GetListMessage() != nil:
-		return msg.GetListMessage().GetDescription()
-	case msg.GetButtonsMessage() != nil:
-		return msg.GetButtonsMessage().GetContentText()
+	case msg.GetListMessage() != nil, msg.GetButtonsMessage() != nil:
+		return "[buttons message]"
 	case msg.GetTemplateMessage() != nil:
 		return "[template message]"
 	case msg.GetInteractiveMessage() != nil:
@@ -423,6 +438,12 @@ func messageType(msg *waE2E.Message) string {
 		return "location"
 	case msg.GetContactMessage() != nil:
 		return "contact"
+	case pollOf(msg) != nil:
+		return "poll"
+	case pollResultOf(msg) != nil:
+		return "poll_results"
+	case msg.GetEventMessage() != nil:
+		return "event"
 	}
 	return "text"
 }

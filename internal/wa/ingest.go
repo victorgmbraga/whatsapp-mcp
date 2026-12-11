@@ -33,14 +33,17 @@ const (
 	ignored outcome = iota
 	// stored: a message, new or redelivered.
 	stored
-	// changed: an edit, a deletion or a reaction, applied to an earlier message.
+	// changed: an edit, a deletion, a reaction or a poll vote, applied to an
+	// earlier message.
 	changed
 )
 
 // onMessage persists a live incoming or outgoing message.
 func (c *Client) onMessage(ctx context.Context, evt *events.Message) {
-	msg := unwrap(evt.Message)
-	result := c.record(ctx, evt.Info, msg)
+	// whatsmeow has already taken the view-once envelope off and says so.
+	msg, once := peel(evt.Message)
+	once = once || evt.IsViewOnce
+	result := c.record(ctx, evt.Info, msg, once)
 	if result == ignored {
 		return
 	}
@@ -48,7 +51,57 @@ func (c *Client) onMessage(ctx context.Context, evt *events.Message) {
 	if result != stored {
 		return
 	}
+	c.noteChat(ctx, evt.Info)
 
+	if c.transcribes(msg, once) {
+		go c.transcribeVoiceNote(evt.Info, msg.GetAudioMessage())
+	}
+}
+
+// transcribes says whether a message gets a transcript. A view-once voice
+// note is meant to be heard once, and a transcript would keep it for good.
+func (c *Client) transcribes(msg *waE2E.Message, once bool) bool {
+	return c.stt != nil && msg.GetAudioMessage() != nil && !viewOnceMedia(msg, once)
+}
+
+// onUnavailable records a view-once message sent to this account.
+//
+// WhatsApp does not give one to a linked device at all: it arrives with no
+// content, marked view-once, and can only be opened on the phone. It used to
+// be dropped, so a reply like "nice photo" answered nothing visible. For any
+// other message that could not be read, whatsmeow asks for it again, and it
+// arrives as an ordinary message if that works.
+func (c *Client) onUnavailable(ctx context.Context, evt *events.UndecryptableMessage) {
+	if !evt.IsUnavailable || evt.UnavailableType != events.UnavailableTypeViewOnce {
+		return
+	}
+	chatJID := evt.Info.Chat.ToNonAD().String()
+	if evt.Info.ID == "" || isNotAConversation(chatJID) {
+		return
+	}
+	sender := ""
+	if !evt.Info.Sender.IsEmpty() {
+		sender = evt.Info.Sender.ToNonAD().String()
+	}
+	err := c.st.UpsertMessage(ctx, store.StoredMessage{Message: store.Message{
+		ID:        evt.Info.ID,
+		ChatJID:   chatJID,
+		SenderJID: sender,
+		Content:   "[view-once message: it can only be opened on the phone]",
+		Timestamp: evt.Info.Timestamp,
+		IsFromMe:  evt.Info.IsFromMe,
+		MsgType:   "view_once",
+		ViewOnce:  true,
+	}})
+	if err != nil {
+		return
+	}
+	c.notePushName(ctx, evt.Info)
+	c.noteChat(ctx, evt.Info)
+}
+
+// noteChat records the chat a new message arrived in.
+func (c *Client) noteChat(ctx context.Context, info types.MessageInfo) {
 	// Only an INBOUND message may name a chat.
 	//
 	// evt.Info.PushName is the sender's name, which on a message you sent is
@@ -61,19 +114,15 @@ func (c *Client) onMessage(ctx context.Context, evt *events.Message) {
 	// An empty name never overwrites a stored one, so leaving it blank here
 	// keeps whatever the chat already had.
 	name := ""
-	if !evt.Info.IsFromMe && !evt.Info.IsGroup {
-		name = evt.Info.PushName
+	if !info.IsFromMe && !info.IsGroup {
+		name = info.PushName
 	}
 	_ = c.st.UpsertChat(ctx, store.Chat{
-		JID:      evt.Info.Chat.ToNonAD().String(),
+		JID:      info.Chat.ToNonAD().String(),
 		Name:     name,
-		IsGroup:  evt.Info.IsGroup,
-		LastSeen: evt.Info.Timestamp,
+		IsGroup:  info.IsGroup,
+		LastSeen: info.Timestamp,
 	})
-
-	if c.stt != nil && msg.GetAudioMessage() != nil {
-		go c.transcribeVoiceNote(evt.Info, msg.GetAudioMessage())
-	}
 }
 
 // onHistorySync persists a batch of backfilled conversations.
@@ -102,10 +151,12 @@ func (c *Client) onHistorySync(ctx context.Context, evt *events.HistorySync) {
 				continue
 			}
 			info := historyInfo(chatJID, wm, own)
-			result := c.record(ctx, info, unwrap(wm.GetMessage()))
+			msg, once := peel(wm.GetMessage())
+			result := c.record(ctx, info, msg, once)
 			if result != ignored {
 				c.notePushName(ctx, info)
 			}
+			c.recordHistoryVotes(ctx, chatJID, wm, own)
 			if result == stored && info.Timestamp.After(newest) {
 				newest = info.Timestamp
 			}
@@ -167,7 +218,9 @@ func historyInfo(chat types.JID, wm *waWeb.WebMessageInfo, own types.JID) types.
 // stored, which is what made an edit show up as a blank message beside the
 // old text and a deletion as a stray line while the deleted text stayed
 // readable.
-func (c *Client) record(ctx context.Context, info types.MessageInfo, msg *waE2E.Message) outcome {
+//
+// once says the message came inside a view-once envelope.
+func (c *Client) record(ctx context.Context, info types.MessageInfo, msg *waE2E.Message, once bool) outcome {
 	chatJID := info.Chat.ToNonAD().String()
 	if msg == nil || isNotAConversation(chatJID) {
 		return ignored
@@ -199,6 +252,7 @@ func (c *Client) record(ctx context.Context, info types.MessageInfo, msg *waE2E.
 				IsFromMe:     info.IsFromMe,
 				Content:      ExtractText(edited),
 				MsgType:      messageType(edited),
+				Mentions:     mentionsOf(contextInfoOf(edited)),
 				At:           whenMS(pm.GetTimestampMS(), info.Timestamp),
 			})
 			return changed
@@ -222,25 +276,127 @@ func (c *Client) record(ctx context.Context, info types.MessageInfo, msg *waE2E.
 		return changed
 	}
 
+	if msg.GetPollUpdateMessage() != nil {
+		return c.recordVote(ctx, info, msg, chatJID, sender)
+	}
+	if add := msg.GetPollAddOptionMessage(); add != nil {
+		if id := add.GetPollCreationMessageKey().GetID(); id != "" {
+			_ = c.st.AddPollOption(ctx, chatJID, id, add.GetAddOption().GetOptionName())
+			return changed
+		}
+		return ignored
+	}
+	// An answer to an event invitation shows on the invitation, not as a
+	// message, and arrives encrypted with nothing readable in it.
+	if msg.GetEncEventResponseMessage() != nil {
+		return ignored
+	}
+
 	if isControl(msg) {
 		return ignored
 	}
 
-	sm := store.StoredMessage{Message: store.Message{
-		ID:        info.ID,
-		ChatJID:   chatJID,
-		SenderJID: sender,
-		Content:   ExtractText(msg),
-		Timestamp: info.Timestamp,
-		IsFromMe:  info.IsFromMe,
-		MsgType:   messageType(msg),
-		QuotedID:  contextInfoOf(msg).GetStanzaID(),
-	}}
-	fillMedia(&sm, msg)
+	ci := contextInfoOf(msg)
+	sm := store.StoredMessage{
+		Message: store.Message{
+			ID:        info.ID,
+			ChatJID:   chatJID,
+			SenderJID: sender,
+			Content:   ExtractText(msg),
+			Timestamp: info.Timestamp,
+			IsFromMe:  info.IsFromMe,
+			MsgType:   messageType(msg),
+			QuotedID:  ci.GetStanzaID(),
+		},
+		MentionJIDs: mentionsOf(ci),
+		PollOptions: pollOptions(msg),
+	}
+	if viewOnceMedia(msg, once) {
+		// Recorded as sent, without what would let it be opened again.
+		sm.ViewOnce = true
+		sm.Content = viewOnceText(msg)
+	} else {
+		fillMedia(&sm, msg)
+	}
 	if err := c.st.UpsertMessage(ctx, sm); err != nil {
 		return ignored
 	}
 	return stored
+}
+
+// recordVote applies a poll vote to its poll.
+//
+// A vote arrives encrypted with a key from the poll itself, which whatsmeow
+// keeps for every message it sees, live or from history. A vote on a poll
+// this device never saw cannot be read and is dropped. Either way a vote is
+// never a message of its own.
+func (c *Client) recordVote(ctx context.Context, info types.MessageInfo, msg *waE2E.Message, chatJID, sender string) outcome {
+	pu := msg.GetPollUpdateMessage()
+	pollID := pu.GetPollCreationMessageKey().GetID()
+	if pollID == "" || sender == "" || c.decryptVote == nil {
+		return ignored
+	}
+	vote, err := c.decryptVote(ctx, &events.Message{Info: info, Message: msg})
+	if err != nil {
+		return ignored
+	}
+	_ = c.st.SetPollVote(ctx, store.PollVote{
+		ChatJID:  chatJID,
+		PollID:   pollID,
+		VoterJID: sender,
+		IsFromMe: info.IsFromMe,
+		Options:  vote.GetSelectedOptions(),
+		At:       whenMS(pu.GetSenderTimestampMS(), info.Timestamp),
+	})
+	return changed
+}
+
+// recordHistoryVotes records the votes history sync delivers with a poll.
+// They come already decrypted, attached to the poll rather than as messages.
+func (c *Client) recordHistoryVotes(ctx context.Context, chat types.JID, wm *waWeb.WebMessageInfo, own types.JID) {
+	pollID := wm.GetKey().GetID()
+	for _, pu := range wm.GetPollUpdates() {
+		k := pu.GetPollUpdateMessageKey()
+		voter := keySender(chat, k.GetFromMe(), k.GetParticipant(), own)
+		if voter == "" || pollID == "" {
+			continue
+		}
+		ms := pu.GetSenderTimestampMS()
+		if ms <= 0 {
+			ms = pu.GetServerTimestampMS()
+		}
+		_ = c.st.SetPollVote(ctx, store.PollVote{
+			ChatJID:  chat.String(),
+			PollID:   pollID,
+			VoterJID: voter,
+			IsFromMe: k.GetFromMe(),
+			Options:  pu.GetVote().GetSelectedOptions(),
+			At:       whenMS(ms, time.Unix(int64(wm.GetMessageTimestamp()), 0)),
+		})
+	}
+}
+
+// keySender works out who sent something from its message key: this account,
+// the other person in a one to one chat, or the participant named in a group.
+// It returns "" when that cannot be known.
+func keySender(chat types.JID, fromMe bool, participant string, own types.JID) string {
+	var jid types.JID
+	switch {
+	case fromMe:
+		jid = own
+	case chat.Server == types.DefaultUserServer || chat.Server == types.HiddenUserServer:
+		jid = chat
+	default:
+		parsed, err := types.ParseJID(participant)
+		if err != nil {
+			return ""
+		}
+		jid = parsed
+	}
+	if jid.IsEmpty() || jid.User == "" {
+		return ""
+	}
+	return jid.ToNonAD().String()
 }
 
 // deleteMessage applies a deletion for everyone, including removing the
@@ -301,8 +457,16 @@ func whenMS(ms int64, fallback time.Time) time.Time {
 
 // unwrap strips the envelopes WhatsApp puts around what a person sent:
 // copies to the sender's other devices, disappearing messages, view-once,
-// documents with a caption, edits and album items. They nest in any order.
+// documents with a caption, edits, album items, bot replies and animated
+// stickers. They nest in any order.
 func unwrap(msg *waE2E.Message) *waE2E.Message {
+	inner, _ := peel(msg)
+	return inner
+}
+
+// peel is unwrap that also says whether a view-once envelope was taken off.
+func peel(msg *waE2E.Message) (*waE2E.Message, bool) {
+	once := false
 	for range 8 {
 		var inner *waE2E.Message
 		switch {
@@ -311,11 +475,15 @@ func unwrap(msg *waE2E.Message) *waE2E.Message {
 		case msg.GetEphemeralMessage().GetMessage() != nil:
 			inner = msg.GetEphemeralMessage().GetMessage()
 		case msg.GetViewOnceMessage().GetMessage() != nil:
-			inner = msg.GetViewOnceMessage().GetMessage()
+			inner, once = msg.GetViewOnceMessage().GetMessage(), true
 		case msg.GetViewOnceMessageV2().GetMessage() != nil:
-			inner = msg.GetViewOnceMessageV2().GetMessage()
+			inner, once = msg.GetViewOnceMessageV2().GetMessage(), true
 		case msg.GetViewOnceMessageV2Extension().GetMessage() != nil:
-			inner = msg.GetViewOnceMessageV2Extension().GetMessage()
+			inner, once = msg.GetViewOnceMessageV2Extension().GetMessage(), true
+		case msg.GetBotInvokeMessage().GetMessage() != nil:
+			inner = msg.GetBotInvokeMessage().GetMessage()
+		case msg.GetLottieStickerMessage().GetMessage() != nil:
+			inner = msg.GetLottieStickerMessage().GetMessage()
 		case msg.GetDocumentWithCaptionMessage().GetMessage() != nil:
 			inner = msg.GetDocumentWithCaptionMessage().GetMessage()
 		case msg.GetEditedMessage().GetMessage() != nil:
@@ -324,11 +492,11 @@ func unwrap(msg *waE2E.Message) *waE2E.Message {
 			inner = msg.GetAssociatedChildMessage().GetMessage()
 		}
 		if inner == nil {
-			return msg
+			return msg, once
 		}
 		msg = inner
 	}
-	return msg
+	return msg, once
 }
 
 // bookkeeping are fields WhatsApp attaches to messages for encryption and
