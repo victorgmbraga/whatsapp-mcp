@@ -8,6 +8,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -49,10 +50,27 @@ type Message struct {
 	// Reactions is filled only when the caller asked for them.
 	Reactions []Reaction `json:"reactions,omitempty"`
 
+	// ViewOnce marks a photo, video or voice note sent to be seen once. Its
+	// attachment is not kept, so it cannot be downloaded.
+	ViewOnce bool `json:"view_once,omitempty"`
+
+	// Mentions are the people the message @-mentions. WhatsApp writes a
+	// mention as a bare number, which in a group is usually an anonymous
+	// LID rather than a phone number; reads replace it in the text with the
+	// person's name where one is known.
+	Mentions []Mention `json:"mentions,omitempty"`
+
+	// Poll is set on a poll: its options and who chose each.
+	Poll *Poll `json:"poll,omitempty"`
+
 	// Snippet is populated by Search only. It shows the matched terms in
 	// context, so the model does not have to pull whole messages to see why
 	// something matched.
 	Snippet string `json:"snippet,omitempty"`
+
+	// The stored forms of Mentions and Poll, read by decorate.
+	mentionJIDs string
+	pollOptions string
 }
 
 // Chat is a conversation, direct or group.
@@ -121,8 +139,16 @@ func migrate(db *sql.DB) error {
 		return err
 	}
 
-	if !have["edited_at"] {
-		if _, err := db.Exec(`ALTER TABLE messages ADD COLUMN edited_at INTEGER NOT NULL DEFAULT 0`); err != nil {
+	for _, col := range []struct{ name, def string }{
+		{"edited_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"mentions", "TEXT NOT NULL DEFAULT ''"},
+		{"view_once", "INTEGER NOT NULL DEFAULT 0"},
+		{"poll_options", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		if have[col.name] {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE messages ADD COLUMN ` + col.name + ` ` + col.def); err != nil {
 			return err
 		}
 	}
@@ -171,6 +197,10 @@ type StoredMessage struct {
 	FileLength uint64
 	MediaPath  string
 	Transcript string
+	// MentionJIDs are the JIDs the message @-mentions.
+	MentionJIDs []string
+	// PollOptions are a poll's option names, in order.
+	PollOptions []string
 }
 
 // UpsertMessage records a message. Re-delivery of the same ID updates rather
@@ -185,36 +215,60 @@ type StoredMessage struct {
 //     gone.
 //   - A row that an edit or a deletion created before the original arrived
 //     takes the original's details, and its earlier timestamp, from it.
+//   - A view-once message has no attachment, whichever copy arrives first.
+//   - A poll keeps the options it was first stored with, which may have had
+//     options added since.
 func (s *Store) UpsertMessage(ctx context.Context, m StoredMessage) error {
+	// The attachment is filled in once, by the first copy that has one. A
+	// copy marked view-once carries none, and takes away what an unmarked
+	// copy left.
+	fill := func(col string) string {
+		return col + ` = CASE
+				WHEN excluded.view_once = 1 THEN excluded.` + col + `
+				WHEN messages.deleted = 0 AND messages.view_once = 0 AND messages.media_type = '' THEN excluded.` + col + `
+				ELSE messages.` + col + ` END`
+	}
+	pollOptions := ""
+	if len(m.PollOptions) > 0 {
+		b, err := json.Marshal(m.PollOptions)
+		if err != nil {
+			return err
+		}
+		pollOptions = string(b)
+	}
+
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO messages (
 			id, chat_jid, sender_jid, content, timestamp, is_from_me, msg_type,
 			quoted_id, media_type, filename, media_url, media_key, file_sha256,
-			file_enc_sha256, file_length, media_path, transcript
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			file_enc_sha256, file_length, media_path, transcript, mentions,
+			view_once, poll_options
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(chat_jid, id) DO UPDATE SET
 			content = CASE
 				WHEN messages.deleted = 1 OR messages.edited_at > 0 THEN messages.content
 				WHEN excluded.content <> '' THEN excluded.content
 				ELSE messages.content END,
+			mentions = CASE
+				WHEN messages.deleted = 1 OR messages.edited_at > 0 THEN messages.mentions
+				WHEN excluded.mentions <> '' THEN excluded.mentions
+				ELSE messages.mentions END,
 			timestamp = CASE
 				WHEN excluded.timestamp > 0 AND excluded.timestamp < messages.timestamp THEN excluded.timestamp
 				ELSE messages.timestamp END,
 			sender_jid = CASE WHEN messages.sender_jid = '' THEN excluded.sender_jid ELSE messages.sender_jid END,
 			msg_type   = CASE WHEN messages.deleted = 0 AND excluded.msg_type  <> '' THEN excluded.msg_type  ELSE messages.msg_type  END,
 			quoted_id  = CASE WHEN messages.deleted = 0 AND excluded.quoted_id <> '' THEN excluded.quoted_id ELSE messages.quoted_id END,
-			media_type      = CASE WHEN messages.deleted = 0 AND messages.media_type = '' THEN excluded.media_type      ELSE messages.media_type      END,
-			filename        = CASE WHEN messages.deleted = 0 AND messages.media_type = '' THEN excluded.filename        ELSE messages.filename        END,
-			media_url       = CASE WHEN messages.deleted = 0 AND messages.media_type = '' THEN excluded.media_url       ELSE messages.media_url       END,
-			media_key       = CASE WHEN messages.deleted = 0 AND messages.media_type = '' THEN excluded.media_key       ELSE messages.media_key       END,
-			file_sha256     = CASE WHEN messages.deleted = 0 AND messages.media_type = '' THEN excluded.file_sha256     ELSE messages.file_sha256     END,
-			file_enc_sha256 = CASE WHEN messages.deleted = 0 AND messages.media_type = '' THEN excluded.file_enc_sha256 ELSE messages.file_enc_sha256 END,
-			file_length     = CASE WHEN messages.deleted = 0 AND messages.media_type = '' THEN excluded.file_length     ELSE messages.file_length     END,
+			view_once  = MAX(messages.view_once, excluded.view_once),
+			poll_options = CASE WHEN messages.deleted = 0 AND messages.poll_options = '' THEN excluded.poll_options ELSE messages.poll_options END,
+			`+strings.Join([]string{fill("media_type"), fill("filename"), fill("media_url"), fill("media_key"),
+		fill("file_sha256"), fill("file_enc_sha256"), fill("file_length")}, ",\n\t\t\t")+`,
 			media_path = CASE WHEN messages.deleted = 0 AND excluded.media_path <> '' THEN excluded.media_path ELSE messages.media_path END,
 			transcript = CASE WHEN messages.deleted = 0 AND excluded.transcript <> '' THEN excluded.transcript ELSE messages.transcript END`,
 		m.ID, m.ChatJID, m.SenderJID, m.Content, m.Timestamp.Unix(), m.IsFromMe,
 		m.MsgType, m.QuotedID, m.MediaType, m.Filename, m.MediaURL, m.MediaKey,
-		m.FileSHA256, m.FileEncSHA, m.FileLength, m.MediaPath, m.Transcript)
+		m.FileSHA256, m.FileEncSHA, m.FileLength, m.MediaPath, m.Transcript,
+		strings.Join(m.MentionJIDs, " "), m.ViewOnce, pollOptions)
 	return err
 }
 
@@ -234,7 +288,8 @@ const messageColumns = `
 	COALESCE(CASE
 		WHEN q.deleted = 1 THEN '[deleted]'
 		WHEN length(q.content) > 200 THEN substr(q.content, 1, 200) || '…'
-		ELSE q.content END, '')`
+		ELSE q.content END, ''),
+	m.view_once = 1, m.mentions, m.poll_options`
 
 const messageJoins = `
 	LEFT JOIN chats    c  ON c.jid  = m.chat_jid
@@ -258,7 +313,8 @@ func scanMessages(rows *sql.Rows, withSnippet bool) ([]Message, error) {
 		var ts int64
 		dest := []any{&m.ID, &m.ChatJID, &m.ChatName, &m.SenderJID,
 			&m.SenderName, &m.Content, &ts, &m.IsFromMe, &m.MsgType,
-			&m.MediaType, &m.Filename, &m.Edited, &m.QuotedID, &m.QuotedText}
+			&m.MediaType, &m.Filename, &m.Edited, &m.QuotedID, &m.QuotedText,
+			&m.ViewOnce, &m.mentionJIDs, &m.pollOptions}
 		if withSnippet {
 			dest = append(dest, &m.Snippet)
 		}
@@ -348,6 +404,9 @@ func (s *Store) ListMessages(ctx context.Context, f MessageFilter) (MessagePage,
 		last := page.Messages[limit-1]
 		page.Next = &Cursor{Timestamp: last.Timestamp.Unix(), ChatJID: last.ChatJID, ID: last.ID}
 	}
+	if err := s.decorate(ctx, page.Messages); err != nil {
+		return MessagePage{}, err
+	}
 	if f.IncludeReactions {
 		if err := s.attachReactions(ctx, page.Messages); err != nil {
 			return MessagePage{}, err
@@ -390,10 +449,14 @@ func (s *Store) Search(ctx context.Context, query, chatJID string, limit int) ([
 	if err != nil {
 		return nil, false, err
 	}
-	if len(out) > limit {
-		return out[:limit], true, nil
+	more := len(out) > limit
+	if more {
+		out = out[:limit]
 	}
-	return out, false, nil
+	if err := s.decorate(ctx, out); err != nil {
+		return nil, false, err
+	}
+	return out, more, nil
 }
 
 // ListChats returns chats most recently active first, and whether there are
@@ -543,14 +606,18 @@ type Media struct {
 // GetMedia returns the attachment metadata stored with a message.
 func (s *Store) GetMedia(ctx context.Context, chatJID, messageID string) (Media, error) {
 	var m Media
+	var viewOnce bool
 	err := s.db.QueryRowContext(ctx, `
 		SELECT media_type, media_url, media_key, file_sha256, file_enc_sha256,
-		       file_length, filename, media_path
+		       file_length, filename, media_path, view_once
 		FROM messages WHERE chat_jid = ? AND id = ? AND deleted = 0`, chatJID, messageID).
 		Scan(&m.MediaType, &m.MediaURL, &m.MediaKey, &m.FileSHA256, &m.FileEncSHA,
-			&m.FileLength, &m.Filename, &m.MediaPath)
+			&m.FileLength, &m.Filename, &m.MediaPath, &viewOnce)
 	if err == sql.ErrNoRows {
 		return m, fmt.Errorf("no message %s in chat %s", messageID, chatJID)
+	}
+	if err == nil && viewOnce {
+		return Media{}, fmt.Errorf("message %s was sent to be viewed once; its attachment is not kept", messageID)
 	}
 	return m, err
 }

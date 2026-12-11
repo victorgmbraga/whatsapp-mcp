@@ -36,6 +36,27 @@ fixed before the first link on the server rather than after.
   the start of the message they answer.
 - A history sync batch ran under a 30 second budget meant for single
   messages, so a large one could be cut off partway. It now has 10 minutes.
+- A poll read as `[poll]`, and only the third of its six versions was
+  recognised. Every version now reads as its question and options, and votes,
+  from history and live, are counted on the poll with who chose what, instead
+  of each live vote becoming a `[poll vote]` message of its own. Options added after
+  the poll was sent count too. Shared poll results and events read as text,
+  and answers to an event invitation, which carry nothing readable, are
+  dropped.
+- Business and bot messages (buttons, lists, templates, interactive messages
+  and carousels) read as their text, their choices and the link, number or
+  code a button carries, instead of `[interactive message]` or nothing. A
+  reply to one reads as the choice tapped.
+- A view-once photo, video or voice note sent to this account was dropped:
+  WhatsApp sends a linked device only a view-once mark, without the content,
+  and whatsmeow reports it as an unavailable message. It is now
+  recorded as a view-once message that can only be opened on the phone. One
+  that does arrive with its attachment is marked `view_once`, and the
+  attachment is neither kept, downloaded nor transcribed.
+- @-mentions read as a bare number, which in a group is usually an anonymous
+  LID that looks like a phone number. Who a message mentions is now recorded,
+  and reads show the person's name in the text where it is known, plus a
+  `mentions` list. Only what WhatsApp marked as a mention is rewritten.
 
 ### Changed: reading
 

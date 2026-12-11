@@ -51,8 +51,12 @@ Messages read the way they do on the phone. An edited message shows the
 correction, marked `edited`. A deleted message is gone, and its text and
 attachment are erased from the database. A reply carries the start of the
 message it answers. Reactions are attached to the message they react to, and
-left out unless asked for. A result cut short by `limit` says so with
-`has_more` and in its note, so a page is not mistaken for the whole history.
+left out unless asked for. A poll shows its options and who voted for each. An
+@-mention shows the person's name. Buttons, lists and other business messages
+read as their text and choices. A view-once photo or video is marked
+`view_once` and cannot be downloaded, as on a linked device. A result cut short
+by `limit` says so with `has_more` and in its note, so a page is not mistaken
+for the whole history.
 
 ## Install
 

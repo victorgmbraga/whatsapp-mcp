@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// Edits, deletions and reactions are not messages. Each one names an earlier
+// Edits, deletions, reactions and poll votes are not messages. Each one names an earlier
 // message by its id and changes how that message reads. Storing them as rows
 // of their own is what made an edit show up as a blank message beside the old
 // text, and a deletion as a stray line while the deleted text stayed readable.
@@ -28,7 +28,9 @@ type Edit struct {
 	IsFromMe     bool
 	Content      string
 	MsgType      string
-	At           time.Time
+	// Mentions are the JIDs the corrected text @-mentions.
+	Mentions []string
+	At       time.Time
 }
 
 // ApplyEdit replaces a message's text with its correction.
@@ -50,10 +52,11 @@ func (s *Store) ApplyEdit(ctx context.Context, e Edit) error {
 		at = 1 // edited_at > 0 is what marks a row edited
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO messages (id, chat_jid, sender_jid, content, timestamp, is_from_me, msg_type, edited_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO messages (id, chat_jid, sender_jid, content, timestamp, is_from_me, msg_type, edited_at, mentions)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(chat_jid, id) DO UPDATE SET
 			content   = excluded.content,
+			mentions  = excluded.mentions,
 			edited_at = excluded.edited_at
 		WHERE messages.deleted = 0
 		  AND excluded.edited_at >= messages.edited_at
@@ -61,7 +64,8 @@ func (s *Store) ApplyEdit(ctx context.Context, e Edit) error {
 		       OR messages.sender_jid = excluded.sender_jid
 		       OR messages.sender_jid = ?
 		       OR (messages.is_from_me = 1 AND excluded.is_from_me = 1))`,
-		e.ID, e.ChatJID, e.SenderJID, e.Content, e.At.Unix(), e.IsFromMe, e.MsgType, at, e.AltSenderJID)
+		e.ID, e.ChatJID, e.SenderJID, e.Content, e.At.Unix(), e.IsFromMe, e.MsgType, at,
+		strings.Join(e.Mentions, " "), e.AltSenderJID)
 	return err
 }
 
@@ -85,7 +89,7 @@ func (s *Store) MarkDeleted(ctx context.Context, chatJID, id string, at time.Tim
 		INSERT INTO messages (id, chat_jid, timestamp, deleted)
 		VALUES (?, ?, ?, 1)
 		ON CONFLICT(chat_jid, id) DO UPDATE SET
-			deleted = 1, content = '', transcript = '', quoted_id = '',
+			deleted = 1, content = '', transcript = '', quoted_id = '', mentions = '', poll_options = '',
 			media_type = '', filename = '', media_url = '', media_key = NULL,
 			file_sha256 = NULL, file_enc_sha256 = NULL, file_length = 0, media_path = ''`,
 		id, chatJID, at.Unix())

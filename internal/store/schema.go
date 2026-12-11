@@ -66,6 +66,15 @@ CREATE TABLE IF NOT EXISTS messages (
 	-- When the text was last corrected, in unix milliseconds. 0 if never.
 	-- Databases from before this column get it in migrate.
 	edited_at       INTEGER NOT NULL DEFAULT 0,
+	-- Who the message @-mentions, as JIDs separated by spaces. The text
+	-- carries only the number WhatsApp writes after the @.
+	mentions        TEXT    NOT NULL DEFAULT '',
+	-- 1 for a photo, video or voice note sent to be seen once. Its attachment
+	-- is never recorded, so it cannot be opened again from here.
+	view_once       INTEGER NOT NULL DEFAULT 0,
+	-- A poll's options, as a JSON array of names. Votes name an option by a
+	-- hash of its name, so reading them needs the names.
+	poll_options    TEXT    NOT NULL DEFAULT '',
 
 	PRIMARY KEY (chat_jid, id)
 );
@@ -86,6 +95,20 @@ CREATE TABLE IF NOT EXISTS reactions (
 	sent_at_ms INTEGER NOT NULL,
 
 	PRIMARY KEY (chat_jid, target_id, sender_jid)
+);
+
+-- One row per voter and poll, like reactions. options holds the hex SHA-256
+-- of each chosen option's name, which is how WhatsApp sends a vote. An empty
+-- value is a withdrawn vote, kept so an older one cannot come back.
+CREATE TABLE IF NOT EXISTS poll_votes (
+	chat_jid   TEXT    NOT NULL,
+	poll_id    TEXT    NOT NULL,
+	voter_jid  TEXT    NOT NULL,
+	is_from_me INTEGER NOT NULL DEFAULT 0,
+	options    TEXT    NOT NULL DEFAULT '',
+	sent_at_ms INTEGER NOT NULL,
+
+	PRIMARY KEY (chat_jid, poll_id, voter_jid)
 );
 
 -- External-content FTS5 index over message bodies and voice transcripts.
