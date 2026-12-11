@@ -22,10 +22,6 @@ npm/                  the wrapper published to npm
 
 ## Non-negotiables
 
-**Commit as `n@navid.me`.** Never pass `-c user.email=`. The global config is
-correct and the override is the bug: the wrong address credits a blocked account
-and the Contributors panel reads 0.
-
 **Sending is OFF by default, and this repo is the exception to the house rule.**
 
 Everywhere else, writes work by default, because publishing is the point of a
