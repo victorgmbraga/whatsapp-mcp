@@ -50,6 +50,11 @@ fixed before the first link on the server rather than after.
   `next_offset`. Order no longer varies between calls for messages or chats
   with the same timestamp.
 
+### Changed: releases are automatic
+
+Every push to `main` that changes the binary is released as the next minor
+version, with this section as its notes. Tags are no longer pushed by hand.
+
 ### Breaking: one server, one agent
 
 The server now has a single deployment: a Linux server where it runs as its

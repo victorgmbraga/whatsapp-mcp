@@ -1,8 +1,22 @@
 name: Release
 
+# Every push to main that changes the binary is released: the next minor
+# version is tagged, built, checked and published, with the changelog's
+# Unreleased section as its notes. Nobody tags by hand.
+#
+# A push that leaves the binary as it was (documentation, tests, CI) is not
+# released.
+# The next one that changes it carries it along. Run the workflow by hand to
+# release main as it stands.
 on:
   push:
-    tags: ['v*']
+    branches: [main]
+  workflow_dispatch:
+
+# One release at a time, so two quick merges cannot both claim one version.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -10,20 +24,68 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+        with:
+          # The tip of main rather than the commit that started the run, so a
+          # run that waited behind another releases everything that landed.
+          ref: main
+          # Every tag, to find the last release and what changed since.
+          fetch-depth: 0
+
+      - name: What to release
+        id: plan
+        run: |
+          last=$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
+          # Tests and this workflow's own tool are not in the binary.
+          if [[ -n $last && $GITHUB_EVENT_NAME == push ]] &&
+            git diff --quiet "$last" HEAD -- '*.go' go.mod go.sum ':!*_test.go' ':!tools/'; then
+            echo "Nothing in the binary changed since $last."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git tag --points-at HEAD | grep -q '^v'; then
+            echo "main is already released as $(git tag --points-at HEAD | head -n1)."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Minor only. A major version would change the Go module path
+          # (/v2), which breaks go install for everyone on the old one.
+          IFS=. read -r major minor _ <<< "${last:-v0.0.0}"
+          version="${major#v}.$((minor + 1)).0"
+          echo "Releasing v$version (last: ${last:-none})."
+          echo "release=true" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - if: steps.plan.outputs.release == 'true'
+        uses: actions/setup-go@v5
         with:
           go-version: stable
 
       # Nothing ships that the suite has not passed.
-      - run: go test ./...
+      - if: steps.plan.outputs.release == 'true'
+        run: go vet ./... && go test -race ./...
+
+      - name: Changelog and tag
+        if: steps.plan.outputs.release == 'true'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          go run ./tools/release -version "$VERSION" -date "$(date -u +%F)" \
+            -changelog CHANGELOG.md -notes "$RUNNER_TEMP/notes.md"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -am "Release v$VERSION"
+          git tag -a "v$VERSION" -m "v$VERSION"
 
       # Only the one machine this runs on: a Linux x86_64 server. Pure Go with
       # no cgo, so the binary is static. tar keeps the executable bit.
       - name: Build
+        if: steps.plan.outputs.release == 'true'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
           mkdir -p dist build
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
             go build -trimpath -ldflags "-s -w -X main.version=$VERSION" \
@@ -33,15 +95,22 @@ jobs:
       # Published next to the archive so deploy/install.sh can check the
       # download before installing it.
       - name: Checksums
+        if: steps.plan.outputs.release == 'true'
         run: |
           cd dist
           sha256sum whatsapp-mcp_* > SHA256SUMS
           cat SHA256SUMS
 
-      - name: Publish the release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/whatsapp-mcp_*
-            dist/SHA256SUMS
-          generate_release_notes: true
+      # The changelog commit and its tag land together or not at all. If main
+      # moved since the checkout, the push is refused, and the run that the
+      # newer push started releases everything.
+      - name: Publish
+        if: steps.plan.outputs.release == 'true'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git push --atomic origin HEAD:main "v$VERSION"
+          gh release create "v$VERSION" dist/whatsapp-mcp_* dist/SHA256SUMS \
+            --verify-tag --title "v$VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md" --generate-notes
