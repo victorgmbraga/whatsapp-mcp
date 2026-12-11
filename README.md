@@ -218,8 +218,13 @@ go build ./... && go vet ./... && go test -race ./...
 ```
 
 A green suite is not a working server: link a device and run the real thing
-before calling a change done. Pushing a `v*` tag runs the release workflow,
-which tests, builds `linux_amd64` and publishes it with `SHA256SUMS`.
+before calling a change done.
+
+Releases are automatic. Every push to `main` that changes the binary is tested,
+tagged with the next minor version, built for `linux_amd64` and published with
+`SHA256SUMS`. The `## Unreleased` section of `CHANGELOG.md` becomes the release
+notes and moves under the new version. Pushes that touch only documentation or
+tests are not released; run the Release workflow by hand to release one.
 
 ## Dependencies
 

@@ -61,10 +61,14 @@ delivers, for live messages and for history alike; both go through `record`.
 Edits, deletions and reactions name an earlier message and are applied to it,
 never stored as messages of their own.
 
-**Releases come only from this repository.** Pushing a `v*` tag runs
-`.github/workflows/release.yml`, which tests, builds every target and publishes
-the archives with checksums. Do not point any install path, script or doc at
-another repository's binaries or module path.
+**Releases come only from this repository, and only from CI.** Every push to
+`main` that changes the binary runs `.github/workflows/release.yml`: it tests,
+takes the next minor version, moves the changelog's `## Unreleased` section
+under it, commits that, tags, builds and publishes the archive with checksums.
+Never tag by hand. Record what a change means for the user under
+`## Unreleased` in `CHANGELOG.md`, since that becomes the release notes. Never
+release a major version: it would change the Go module path. Do not point any
+install path, script or doc at another repository's binaries or module path.
 
 ## Before claiming it works
 
