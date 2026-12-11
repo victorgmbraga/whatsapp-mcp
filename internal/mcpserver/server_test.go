@@ -1,8 +1,11 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,19 +17,30 @@ import (
 	"github.com/victorgmbraga/whatsapp-mcp/internal/wa"
 )
 
-type fakeWA struct{}
+type fakeWA struct {
+	attachments map[string]wa.Attachment
+}
 
 func (f *fakeWA) Status() wa.Status {
 	return wa.Status{Paired: true, Connected: true, JID: "1@s.whatsapp.net"}
 }
 
-func (f *fakeWA) DownloadMedia(_ context.Context, chatJID, messageID string) (string, error) {
-	return "/tmp/" + messageID + ".jpg", nil
+func (f *fakeWA) DownloadMedia(_ context.Context, chatJID, messageID string) (wa.Attachment, error) {
+	att, ok := f.attachments[messageID]
+	if !ok {
+		return wa.Attachment{}, fmt.Errorf("message %s has no attachment", messageID)
+	}
+	return att, nil
 }
 
 // session wires a real MCP client to a real MCP server over the SDK's
 // in-memory transport, so these tests exercise the actual protocol.
 func session(t *testing.T) (*mcp.ClientSession, *store.Store) {
+	t.Helper()
+	return sessionWith(t, &fakeWA{})
+}
+
+func sessionWith(t *testing.T, fake *fakeWA) (*mcp.ClientSession, *store.Store) {
 	t.Helper()
 	ctx := context.Background()
 
@@ -36,7 +50,7 @@ func session(t *testing.T) (*mcp.ClientSession, *store.Store) {
 	}
 	t.Cleanup(func() { st.Close() })
 
-	srv := New(Deps{Store: st, Client: &fakeWA{}})
+	srv := New(Deps{Store: st, Client: fake})
 
 	serverT, clientT := mcp.NewInMemoryTransports()
 	if _, err := srv.Connect(ctx, serverT, nil); err != nil {
@@ -172,5 +186,98 @@ func TestBadTimestampGivesAUsefulError(t *testing.T) {
 	}
 	if !strings.Contains(text, "RFC3339") {
 		t.Errorf("the error should say what format is expected, got %q", text)
+	}
+}
+
+// The agent runs as another user and cannot read this service's data
+// directory, so download_media must return the bytes themselves, in the block
+// type a client can use, and never the private path.
+func TestDownloadMediaReturnsTheContents(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, data []byte) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	png := append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 32)...)
+	pdf := []byte("%PDF-1.7\n%fake\n")
+	ogg := append([]byte("OggS"), make([]byte, 40)...)
+
+	fake := &fakeWA{attachments: map[string]wa.Attachment{
+		"IMG": {Path: write("IMG.jpg", png), MediaType: "image"},
+		"DOC": {Path: write("DOC_invoice.pdf", pdf), MediaType: "document", Filename: "invoice.pdf"},
+		"PTT": {Path: write("PTT.ogg", ogg), MediaType: "audio"},
+	}}
+	cs, _ := sessionWith(t, fake)
+
+	cases := []struct {
+		id, mime string
+		check    func(mcp.Content) []byte
+	}{
+		{"IMG", "image/png", func(c mcp.Content) []byte {
+			if ic, ok := c.(*mcp.ImageContent); ok {
+				return ic.Data
+			}
+			return nil
+		}},
+		{"DOC", "application/pdf", func(c mcp.Content) []byte {
+			if er, ok := c.(*mcp.EmbeddedResource); ok && er.Resource != nil {
+				return er.Resource.Blob
+			}
+			return nil
+		}},
+		{"PTT", "audio/ogg", func(c mcp.Content) []byte {
+			if ac, ok := c.(*mcp.AudioContent); ok {
+				return ac.Data
+			}
+			return nil
+		}},
+	}
+
+	for _, c := range cases {
+		res := call(t, cs, "download_media", map[string]any{"chat_jid": "a@s.whatsapp.net", "message_id": c.id})
+		if res.IsError {
+			t.Fatalf("%s: unexpected error result", c.id)
+		}
+
+		raw, _ := json.Marshal(res.StructuredContent)
+		if strings.Contains(string(raw), dir) {
+			t.Errorf("%s: the private path leaked into the result: %s", c.id, raw)
+		}
+		var out downloadMediaOut
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("%s: unmarshal: %v", c.id, err)
+		}
+		if out.MIMEType != c.mime {
+			t.Errorf("%s: want mime %s, got %s", c.id, c.mime, out.MIMEType)
+		}
+
+		var got []byte
+		for _, block := range res.Content {
+			if b := c.check(block); b != nil {
+				got = b
+			}
+		}
+		want, _ := os.ReadFile(fake.attachments[c.id].Path)
+		if !bytes.Equal(got, want) {
+			t.Errorf("%s: want the file's bytes in a %s block, got %d bytes", c.id, c.mime, len(got))
+		}
+	}
+}
+
+func TestDownloadMediaRefusesOversizedFiles(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "big.mp4")
+	if err := os.WriteFile(p, make([]byte, maxInlineMedia+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cs, _ := sessionWith(t, &fakeWA{attachments: map[string]wa.Attachment{
+		"BIG": {Path: p, MediaType: "video"},
+	}})
+
+	res := call(t, cs, "download_media", map[string]any{"chat_jid": "a@s.whatsapp.net", "message_id": "BIG"})
+	if !res.IsError {
+		t.Fatal("a file over the inline limit should be an error, not a huge response")
 	}
 }

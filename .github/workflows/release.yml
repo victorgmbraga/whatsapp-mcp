@@ -19,31 +19,19 @@ jobs:
       # Nothing ships that the suite has not passed.
       - run: go test ./...
 
-      # Pure Go, no cgo, so every target builds from one machine.
-      #
-      # Unix builds go in a tar.gz rather than a bare gzip, because tar keeps
-      # the executable bit and a bare gzip loses it. Windows gets a zip, which
-      # it can open without extra tools.
-      - name: Build every target
+      # Only the one machine this runs on: a Linux x86_64 server. Pure Go with
+      # no cgo, so the binary is static. tar keeps the executable bit.
+      - name: Build
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           mkdir -p dist build
-          for t in darwin_arm64 darwin_amd64 linux_amd64 linux_arm64 windows_amd64; do
-            GOOS="${t%%_*}"; GOARCH="${t##*_}"
-            EXT=""; [ "$GOOS" = "windows" ] && EXT=".exe"
-            rm -rf build/*
-            CGO_ENABLED=0 GOOS=$GOOS GOARCH=$GOARCH \
-              go build -trimpath -ldflags "-s -w -X main.version=$VERSION" \
-              -o "build/whatsapp-mcp$EXT" ./cmd/whatsapp-mcp
-            if [ "$GOOS" = "windows" ]; then
-              (cd build && zip -q "../dist/whatsapp-mcp_$t.zip" "whatsapp-mcp$EXT")
-            else
-              tar -C build -czf "dist/whatsapp-mcp_$t.tar.gz" "whatsapp-mcp$EXT"
-            fi
-          done
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -trimpath -ldflags "-s -w -X main.version=$VERSION" \
+            -o build/whatsapp-mcp ./cmd/whatsapp-mcp
+          tar -C build -czf dist/whatsapp-mcp_linux_amd64.tar.gz whatsapp-mcp
 
-      # Published next to the binaries so a download can be checked before it
-      # is run. The README shows how.
+      # Published next to the archive so deploy/install.sh can check the
+      # download before installing it.
       - name: Checksums
         run: |
           cd dist

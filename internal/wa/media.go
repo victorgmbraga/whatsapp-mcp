@@ -32,23 +32,35 @@ func (d *mediaDownloadable) GetFileSHA256() []byte    { return d.fileSHA }
 func (d *mediaDownloadable) GetFileEncSHA256() []byte { return d.fileEncSHA }
 func (d *mediaDownloadable) GetFileLength() uint64    { return d.fileLength }
 
-// DownloadMedia fetches and decrypts an attachment, writes it into the data
-// directory and returns the path.
+// Attachment is a downloaded file and what is known about it.
+type Attachment struct {
+	// Path is where it was written, inside the data directory. Only this
+	// process can read it there, so it is never handed to the agent.
+	Path string
+	// Filename is the sender's name for it, empty for photos and voice notes.
+	Filename string
+	// MediaType is image, video, audio or document.
+	MediaType string
+}
+
+// DownloadMedia fetches and decrypts an attachment, caches it in the data
+// directory and says where.
 //
-// Unlike the implementation this replaces, the caller does not have to know
-// the media type or hunt for a direct path. Everything needed was stored when
-// the message arrived.
-func (c *Client) DownloadMedia(ctx context.Context, chatJID, messageID string) (string, error) {
+// The caller does not have to know the media type or hunt for a direct path.
+// Everything needed was stored when the message arrived.
+func (c *Client) DownloadMedia(ctx context.Context, chatJID, messageID string) (Attachment, error) {
 	m, err := c.st.GetMedia(ctx, chatJID, messageID)
 	if err != nil {
-		return "", err
+		return Attachment{}, err
 	}
 	if m.MediaType == "" {
-		return "", fmt.Errorf("message %s has no attachment", messageID)
+		return Attachment{}, fmt.Errorf("message %s has no attachment", messageID)
 	}
+	att := Attachment{Filename: m.Filename, MediaType: m.MediaType}
 	if m.MediaPath != "" {
 		if _, err := os.Stat(m.MediaPath); err == nil {
-			return m.MediaPath, nil // already downloaded
+			att.Path = m.MediaPath // already downloaded
+			return att, nil
 		}
 	}
 
@@ -73,21 +85,21 @@ func (c *Client) DownloadMedia(ctx context.Context, chatJID, messageID string) (
 		mediaType:  kind,
 	})
 	if err != nil {
-		return "", fmt.Errorf("download failed: %w", err)
+		return Attachment{}, fmt.Errorf("download failed: %w", err)
 	}
 
 	dir := filepath.Join(c.dataDir, "media", sanitise(chatJID))
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", err
+		return Attachment{}, err
 	}
 
-	path := filepath.Join(dir, mediaFileName(messageID, m.Filename, m.MediaType))
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		return "", err
+	att.Path = filepath.Join(dir, mediaFileName(messageID, m.Filename, m.MediaType))
+	if err := os.WriteFile(att.Path, data, 0o600); err != nil {
+		return Attachment{}, err
 	}
 
-	_ = c.st.SetMediaPath(ctx, chatJID, messageID, path)
-	return path, nil
+	_ = c.st.SetMediaPath(ctx, chatJID, messageID, att.Path)
+	return att, nil
 }
 
 // directPath strips the CDN host off a stored media URL, because whatsmeow

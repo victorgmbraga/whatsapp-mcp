@@ -1,78 +1,149 @@
 #!/usr/bin/env bash
-# Install whatsapp-mcp as a systemd service on a Linux server.
+# Install or update whatsapp-mcp as a systemd service for a local agent.
 #
-# Deliberately isolated so it cannot collide with anything already on the box:
+# The service runs as its own user, so the agent can reach WhatsApp history
+# only through the MCP tools and never reads the session keys or the database:
 #
 #   own user      whatsappmcp, no login shell, no sudo
 #   own directory /var/lib/whatsapp-mcp, mode 700, owned by that user
 #   own port      8787 by default, bound to 127.0.0.1 only
-#   own service   whatsapp-mcp.service
+#   token         /etc/whatsapp-mcp/token, readable by root and the agent's
+#                 user only, handed to the service with LoadCredential so it
+#                 never appears in ps or in the unit file
 #
-# It binds to loopback, so nothing is exposed to the internet by this script.
-# Put it behind your existing reverse proxy, or reach it over an SSH tunnel.
+# Run it again to update: it downloads the release, verifies it, replaces the
+# binary and restarts the service, keeping the token and the data.
 #
-# Usage:  sudo bash install.sh [--port 8787]
+# Usage:  sudo bash install.sh [--client-user hermes] [--port 8787]
+#                              [--transcribe off|local|groq] [--lang pt]
+#                              [--model NAME]
+#                              [--version latest|vX.Y.Z] [--binary PATH]
 
 set -euo pipefail
 
 PORT=8787
+CLIENT_USER=hermes
+TRANSCRIBE=off
+LANG_HINT=""
+MODEL=""
+VERSION=latest
+LOCAL_BINARY=""
 while [[ $# -gt 0 ]]; do
   case $1 in
     --port) PORT="$2"; shift 2 ;;
+    --client-user) CLIENT_USER="$2"; shift 2 ;;
+    --transcribe) TRANSCRIBE="$2"; shift 2 ;;
+    --lang) LANG_HINT="$2"; shift 2 ;;
+    --model) MODEL="$2"; shift 2 ;;
+    --version) VERSION="$2"; shift 2 ;;
+    --binary) LOCAL_BINARY="$2"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 1 ;;
   esac
 done
 
+REPO=victorgmbraga/whatsapp-mcp
 USER_NAME=whatsappmcp
 DATA_DIR=/var/lib/whatsapp-mcp
+CONF_DIR=/etc/whatsapp-mcp
+TOKEN_FILE=${CONF_DIR}/token
+ENV_FILE=${CONF_DIR}/env
 BIN=/usr/local/bin/whatsapp-mcp
+UNIT=/etc/systemd/system/whatsapp-mcp.service
 
-[[ $EUID -eq 0 ]] || { echo "run with sudo" >&2; exit 1; }
+fail() { echo "error: $*" >&2; exit 1; }
 
-# Refuse rather than fight for a port something else already holds.
-if ss -ltn 2>/dev/null | grep -q ":${PORT} "; then
-  echo "port ${PORT} is already in use. Pick another with --port." >&2
-  exit 1
+[[ $EUID -eq 0 ]] || fail "run with sudo"
+id -u "$CLIENT_USER" >/dev/null 2>&1 || fail "user ${CLIENT_USER} does not exist. Pass the agent's user with --client-user"
+case $TRANSCRIBE in off|local|groq) ;; *) fail "--transcribe must be off, local or groq" ;; esac
+
+# Refuse rather than fight for a port something else holds, unless it is this
+# service holding it, which is the update case.
+if ss -ltnp 2>/dev/null | grep ":${PORT} " | grep -vq whatsapp-mcp; then
+  fail "port ${PORT} is already in use. Pick another with --port"
 fi
 
-# The binary is expected at ${BIN} already. Cross compile it on your machine
-# and scp it up, which avoids installing a Go toolchain on the server:
-#
-#   CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o whatsapp-mcp ./cmd/whatsapp-mcp
-#   scp whatsapp-mcp root@your-server:/usr/local/bin/whatsapp-mcp
-#
-# If Go is present and the repo is public, this builds it in place instead.
-if [[ ! -x "$BIN" ]]; then
-  if command -v go >/dev/null; then
-    echo "==> building from source"
-    GOBIN=/usr/local/bin go install github.com/victorgmbraga/whatsapp-mcp/cmd/whatsapp-mcp@latest
+# Local transcription runs the openai-whisper command inside the service, so
+# it has to be installed system-wide: the service cannot see any home folder.
+if [[ $TRANSCRIBE == local ]]; then
+  command -v whisper >/dev/null || fail "--transcribe local needs the openai-whisper 'whisper' command on the system PATH, for example in /usr/local/bin"
+  command -v ffmpeg >/dev/null || fail "--transcribe local needs ffmpeg: apt install ffmpeg"
+fi
+
+echo "==> installing the binary"
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+if [[ -n $LOCAL_BINARY ]]; then
+  [[ -f $LOCAL_BINARY ]] || fail "no file at ${LOCAL_BINARY}"
+  cp "$LOCAL_BINARY" "$TMP/whatsapp-mcp"
+else
+  [[ $(uname -m) == x86_64 ]] || fail "releases are built for linux_amd64 only. Build the binary and pass --binary"
+  ASSET=whatsapp-mcp_linux_amd64.tar.gz
+  if [[ $VERSION == latest ]]; then
+    URL="https://github.com/${REPO}/releases/latest/download"
   else
-    echo "no binary at ${BIN} and no Go toolchain. Upload the binary first, see the comment above." >&2
-    exit 1
+    URL="https://github.com/${REPO}/releases/download/${VERSION}"
   fi
+  curl -fsSL -o "$TMP/$ASSET" "$URL/$ASSET"
+  curl -fsSL -o "$TMP/SHA256SUMS" "$URL/SHA256SUMS"
+  # Nothing is installed unless the archive matches the published checksum.
+  (cd "$TMP" && grep " ${ASSET}\$" SHA256SUMS | sha256sum -c --quiet -) || fail "checksum mismatch for ${ASSET}"
+  tar -xzf "$TMP/$ASSET" -C "$TMP"
 fi
-chmod +x "$BIN"
+install -m 0755 -o root -g root "$TMP/whatsapp-mcp" "$BIN"
+echo "    $("$BIN" version)"
 
-echo "==> creating the service user and data directory"
+echo "==> service user and data directory"
 id -u "$USER_NAME" >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin "$USER_NAME"
-mkdir -p "$DATA_DIR"
-chown "$USER_NAME:$USER_NAME" "$DATA_DIR"
-chmod 700 "$DATA_DIR"
+install -d -m 0700 -o "$USER_NAME" -g "$USER_NAME" "$DATA_DIR"
 
-# A token is mandatory. Generate one and keep it out of the unit file, which is
-# world readable, by putting it in a 600 environment file instead.
-ENV_FILE=/etc/whatsapp-mcp.env
-if [[ ! -f "$ENV_FILE" ]]; then
-  TOKEN="wamcp_$(head -c32 /dev/urandom | xxd -p -c64)"
-  printf 'WAMCP_TOKEN=%s\n' "$TOKEN" > "$ENV_FILE"
-  chmod 600 "$ENV_FILE"
-  chown "$USER_NAME:$USER_NAME" "$ENV_FILE"
+echo "==> token and environment"
+install -d -m 0755 -o root -g root "$CONF_DIR"
+if [[ ! -s $TOKEN_FILE ]]; then
+  ( umask 077; printf 'wamcp_%s\n' "$(openssl rand -hex 32)" > "$TOKEN_FILE" )
+fi
+# Root owns it and the agent's group may read it. The service itself gets a
+# private copy through LoadCredential, so it needs no access to this file.
+chown "root:${CLIENT_USER}" "$TOKEN_FILE"
+chmod 0640 "$TOKEN_FILE"
+
+if [[ ! -f $ENV_FILE ]]; then
+  ( umask 077; cat > "$ENV_FILE" <<'ENV'
+# Read by whatsapp-mcp.service. Root only.
+# Needed only with --transcribe groq.
+GROQ_API_KEY=
+ENV
+  )
+fi
+chown root:root "$ENV_FILE"
+chmod 0600 "$ENV_FILE"
+
+EXTRA_ARGS=""
+EXTRA_ENV=""
+MEMORY_MAX=512M
+case $TRANSCRIBE in
+  groq)
+    EXTRA_ARGS="--transcribe groq"
+    if [[ -n $MODEL ]]; then EXTRA_ARGS="${EXTRA_ARGS} --transcribe-model ${MODEL}"; fi
+    grep -Eq '^GROQ_API_KEY=.+' "$ENV_FILE" || echo "    note: set GROQ_API_KEY in ${ENV_FILE} before starting, or the service will refuse to start"
+    ;;
+  local)
+    # openai-whisper defaults to turbo, too big for a CPU and this memory
+    # cap. small is a fair trade of accuracy for speed on a server.
+    EXTRA_ARGS="--transcribe local --transcribe-model ${MODEL:-small}"
+    # whisper downloads its model into $XDG_CACHE_HOME/whisper on first use,
+    # and the only writable place this service has is its data directory.
+    EXTRA_ENV="Environment=HOME=${DATA_DIR} XDG_CACHE_HOME=${DATA_DIR}/cache"
+    MEMORY_MAX=4G
+    ;;
+esac
+if [[ -n $LANG_HINT ]]; then
+  EXTRA_ARGS="${EXTRA_ARGS} --transcribe-lang ${LANG_HINT}"
 fi
 
-echo "==> writing the systemd unit"
-cat > /etc/systemd/system/whatsapp-mcp.service <<UNIT
+echo "==> systemd unit"
+cat > "$UNIT" <<UNIT
 [Unit]
-Description=WhatsApp MCP server
+Description=WhatsApp MCP server (read-only) for ${CLIENT_USER}
 After=network-online.target
 Wants=network-online.target
 
@@ -81,22 +152,35 @@ Type=simple
 User=${USER_NAME}
 Group=${USER_NAME}
 EnvironmentFile=${ENV_FILE}
-ExecStart=${BIN} --http 127.0.0.1:${PORT} --token \${WAMCP_TOKEN} --data-dir ${DATA_DIR}
+${EXTRA_ENV}
+LoadCredential=token:${TOKEN_FILE}
+ExecStart=${BIN} --http 127.0.0.1:${PORT} --token-file %d/token --data-dir ${DATA_DIR} ${EXTRA_ARGS}
 Restart=always
-RestartSec=5
+RestartSec=10
 
-# Hardening. This process holds your WhatsApp session keys, so it gets no more
+# Hardening. This process holds the WhatsApp session keys, so it gets no more
 # of the system than it needs.
+UMask=0077
 NoNewPrivileges=true
+CapabilityBoundingSet=
 PrivateTmp=true
+PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=true
+ProtectProc=invisible
 ReadWritePaths=${DATA_DIR}
 ProtectKernelTunables=true
 ProtectKernelModules=true
+ProtectKernelLogs=true
 ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
 RestrictAddressFamilies=AF_INET AF_INET6
-MemoryMax=512M
+MemoryMax=${MEMORY_MAX}
 
 [Install]
 WantedBy=multi-user.target
@@ -104,28 +188,32 @@ UNIT
 
 systemctl daemon-reload
 systemctl enable whatsapp-mcp >/dev/null 2>&1 || true
+systemctl try-restart whatsapp-mcp
 
 cat <<DONE
 
-Installed. It is NOT running yet, because WhatsApp has to be linked first and
-that needs a QR code you scan in a terminal.
+Installed. If this is the first install, the service is not running yet,
+because WhatsApp has to be linked with a QR code first.
 
   1. Link it, once:
 
        sudo -u ${USER_NAME} ${BIN} login --data-dir ${DATA_DIR}
 
-     Scan the QR with WhatsApp, Settings, Linked Devices, Link a Device.
+     Scan the QR with WhatsApp: Settings, Linked Devices, Link a Device.
 
   2. Start it:
 
        sudo systemctl start whatsapp-mcp
        systemctl status whatsapp-mcp
+       curl -s http://127.0.0.1:${PORT}/healthz
 
-  3. Your bearer token:
+  3. Point ${CLIENT_USER}'s agent at it:
 
-       sudo cat ${ENV_FILE}
+       URL     http://127.0.0.1:${PORT}/
+       Header  Authorization: Bearer <contents of ${TOKEN_FILE}>
 
-It listens on 127.0.0.1:${PORT} only. Nothing is exposed to the internet until
-you point a reverse proxy at it.
+     ${CLIENT_USER} can read the token with: cat ${TOKEN_FILE}
+
+It listens on 127.0.0.1:${PORT} only and cannot send WhatsApp messages.
 
 DONE

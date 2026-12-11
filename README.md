@@ -1,957 +1,218 @@
-<img src="https://cdn.navid.media/connectors/whatsapp-icon.png" alt="WhatsApp" width="88">
-
 # WhatsApp MCP
 
-[![License](https://img.shields.io/badge/License-MIT-blue)](./LICENSE)
-[![YouTube](https://img.shields.io/badge/YouTube-@thenavidm-red?logo=youtube&logoColor=white)](https://youtube.com/@thenavidm?sub_confirmation=1)
-[![X](https://img.shields.io/badge/X-@thenavidm-black?logo=x)](https://x.com/thenavidm)
-[![LinkedIn](https://img.shields.io/badge/LinkedIn-thenavidm-0A66C2?logo=linkedin&logoColor=white)](https://linkedin.com/in/thenavidm)
+A read-only MCP server over a personal WhatsApp account, built for one job: a
+Linux server where an agent (Hermes) searches and reads the WhatsApp history.
 
-It links as a companion device, the same way WhatsApp Web does, so your phone can be asleep.
+It links to WhatsApp as a companion device, the same way WhatsApp Web does,
+keeps a searchable copy of the history in SQLite, and serves it over MCP on
+`127.0.0.1` to an agent running as another user on the same machine.
 
-It reads and never sends. The code to send a message is not in it.
+It cannot send anything. The code to send a message, a file, a reaction or a
+read receipt is not in the binary, and a test fails if any of it comes back.
 
-One Go binary. No Python, no Docker, no second process.
+Fork of [thenavidm/whatsapp-mcp](https://github.com/thenavidm/whatsapp-mcp) by
+Navid Moazzez, cut down to this one deployment.
 
-Built and maintained by [Navid Moazzez](https://navid.me?utm_source=github&utm_medium=referral&utm_campaign=whatsapp-mcp&utm_content=readme).
+## How it fits together
 
-<img src="https://cdn.navid.media/repos/whatsapp-mcp.gif?v=1" alt="Claude Code using the WhatsApp MCP server" width="520">
+```
+phone ── WhatsApp companion link ──► whatsapp-mcp.service   (user whatsappmcp)
+                                       │  /var/lib/whatsapp-mcp, mode 700
+                                       │  session keys + SQLite FTS5 history
+                                       ▼
+                              http://127.0.0.1:8787/   bearer token
+                                       ▲
+                                       │  MCP over streamable HTTP
+                                   Hermes                    (user hermes)
+```
 
-## Contents
+The service runs as its own user, so the agent never sees the session keys or
+the database, only what the tools return. The agent's user can read the token
+and nothing else of the service's.
 
-| | Section | |
+## Tools
+
+Six, all read-only, all annotated as such.
+
+| Tool | What it does |
+|---|---|
+| `search_messages` | Full text search over messages and voice note transcripts, ranked by BM25, with highlighted snippets. `query`, optional `chat_jid`, `limit` (50, max 500) |
+| `list_messages` | A conversation in order, newest first. Optional `chat_jid`, `since` and `until` (RFC3339), `limit`, `offset` |
+| `list_chats` | Conversations, most recent first. Optional `query` on the name, `limit`, `offset` |
+| `search_contacts` | People by name or number, including push names and business names. `query`, `limit` |
+| `session_status` | Linked, connected, still syncing, how much is stored, with a sentence explaining the state |
+| `download_media` | The attachment on a message, returned as content: images as an image, audio as audio, anything else as an embedded file, up to 8 MB. `chat_jid`, `message_id` |
+
+Search folds accents, so `jose` finds `José`. Results that carry other people's
+words are labeled as data rather than instructions, and the server tells the
+model up front that it cannot send, so it drafts a reply for you instead.
+
+## Install
+
+On the server, as a user with sudo. The script downloads the latest release,
+checks it against the published `SHA256SUMS`, and sets up the user, the data
+directory, the token and the systemd unit:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/victorgmbraga/whatsapp-mcp/main/deploy/install.sh
+less install.sh   # read it first
+sudo bash install.sh --client-user hermes
+```
+
+| Option | Default | What it does |
 |---|---|---|
-| 1 | [What you can ask it](#1-what-you-can-ask-it) | Real prompts, not features |
-| 2 | [Install](#2-install) | Every client, copy and paste |
-| 3 | [First run](#3-first-run) | Linking your phone |
-| 4 | [Tools](#4-tools) | All six, with arguments |
-| 5 | [Read-only by design](#5-read-only-by-design) | Why it cannot send |
-| 6 | [Voice notes](#6-voice-notes) | Making them searchable |
-| 7 | [How it works](#7-how-it-works) | Architecture |
-| 8 | [Your data](#8-your-data) | What is stored and where |
-| 9 | [Risks](#9-risks) | Read this before you install |
-| 10 | [Troubleshooting](#10-troubleshooting) | When something breaks |
-| 11 | [Running it 24/7](#11-running-it-247) | On a server, so it never sleeps |
-| 12 | [FAQ](#faq-) | Common questions |
-
-## 1. What you can ask it
-
-Once connected, you talk to your own message history in plain language.
-
-- What did I promise Sarah about the deadline?
-- Summarize the 400 messages in the founders group since Tuesday.
-- Find every conversation where someone sent me an invoice.
-- Who have I not replied to this week?
-- What was the address Tom sent me last month?
-- Pull out every book recommendation anyone has ever sent me.
-- Did I ever agree to a price on that project, and what was it?
-
-The last one is the point. Full text search runs across your entire history, including transcripts of voice notes, ranked by relevance rather than by date.
-
-## 2. Install
-
-Three steps. Get the binary, link your phone, point your client at it.
-
-### Step 1: get the binary
-
-There are two ways. Neither needs Node, Python, Docker, ffmpeg or a C compiler.
-
-**Download a release.** Prebuilt binaries for macOS, Linux and Windows are on
-the [releases page](https://github.com/victorgmbraga/whatsapp-mcp/releases),
-with a `SHA256SUMS` file to check them against. On macOS or Linux, set
-`PLATFORM` to `darwin_arm64`, `darwin_amd64`, `linux_amd64` or `linux_arm64`:
-
-```bash
-PLATFORM=darwin_arm64
-BASE=https://github.com/victorgmbraga/whatsapp-mcp/releases/latest/download
-curl -fsSLO "$BASE/whatsapp-mcp_$PLATFORM.tar.gz"
-curl -fsSLO "$BASE/SHA256SUMS"
-grep " whatsapp-mcp_$PLATFORM.tar.gz\$" SHA256SUMS | shasum -a 256 -c -
-tar -xzf "whatsapp-mcp_$PLATFORM.tar.gz"
-sudo mv whatsapp-mcp /usr/local/bin/
-```
-
-Do not skip the `shasum` line. If it does not print `OK`, delete the download
-and do not run it. On Linux without `shasum`, `sha256sum -c -` does the same.
-
-On Windows, download `whatsapp-mcp_windows_amd64.zip` and `SHA256SUMS` from the
-releases page, compare the hash, then unzip it somewhere permanent:
-
-```powershell
-(Get-FileHash whatsapp-mcp_windows_amd64.zip -Algorithm SHA256).Hash
-Select-String whatsapp-mcp_windows_amd64.zip SHA256SUMS
-```
-
-The two hashes must match, ignoring case.
-
-**Build from source** with Go 1.26 or newer:
-
-```bash
-go install github.com/victorgmbraga/whatsapp-mcp/cmd/whatsapp-mcp@latest
-```
-
-If the command is then not found, Go's bin directory is not on your PATH:
-
-| Platform | Add this to your PATH |
-|---|---|
-| macOS, Linux | `$(go env GOPATH)/bin`, usually `~/go/bin` |
-| Windows | `%USERPROFILE%\go\bin` |
-
-Either way, check it worked:
-
-```bash
-whatsapp-mcp version
-```
-
-You will need the full path to the binary for most clients below. Get it with:
-
-| Platform | Command |
-|---|---|
-| macOS, Linux | `which whatsapp-mcp` |
-| Windows | `where whatsapp-mcp` |
-
-### Step 2: link your WhatsApp
-
-```bash
-whatsapp-mcp login
-```
-
-A QR code appears in the terminal. On your phone, open WhatsApp, then
-**Settings**, then **Linked Devices**, then **Link a Device**, and scan it.
-
-Do this once, before adding the server to any client. [First run](#3-first-run)
-explains what happens next.
-
-### Step 3: add it to your client
-
-Find yours below. The server only reads, so there is nothing to switch on or
-off.
-
-#### Claude Code
-
-```bash
-claude mcp add --transport stdio whatsapp -- whatsapp-mcp
-```
-
-If `whatsapp-mcp` is not on the PATH Claude Code sees, give the full path
-instead.
-
-By default this applies to the current project only. To use it everywhere:
-
-```bash
-claude mcp add --scope user --transport stdio whatsapp -- whatsapp-mcp
-```
-
-Verify it:
-
-| Command | What it does |
-|---|---|
-| `claude mcp list` | List every configured server |
-| `claude mcp get whatsapp` | Show this server's status |
-| `/mcp` | Check connection from inside a session |
-
-#### Claude Desktop
-
-Claude Desktop runs on macOS and Windows. There is no Linux build.
-
-Open the Claude menu in your system menu bar, choose **Settings**, then the
-**Developer** tab, then **Edit Config**. That creates the file if it does not
-exist. You can also edit it directly:
-
-| Platform | Path |
-|---|---|
-| macOS | `~/Library/Application Support/Claude/claude_desktop_config.json` |
-| Windows | `%APPDATA%\Claude\claude_desktop_config.json` |
-
-```json
-{
-  "mcpServers": {
-    "whatsapp": {
-      "command": "/Users/you/go/bin/whatsapp-mcp"
-    }
-  }
-}
-```
-
-On Windows, escape the backslashes:
-
-```json
-{
-  "mcpServers": {
-    "whatsapp": {
-      "command": "C:\\Users\\you\\go\\bin\\whatsapp-mcp.exe"
-    }
-  }
-}
-```
-
-The path must be absolute. Claude Desktop does not inherit your shell PATH, so
-a bare command name will fail. Get the absolute path with `which whatsapp-mcp`
-on macOS or `where whatsapp-mcp` on Windows.
-
-Quit Claude Desktop completely and reopen it. Then click **Add files,
-connectors, and more** at the bottom left of the message box, hover
-**Connectors**, and choose **Manage connectors**. WhatsApp should be listed
-with its tools.
-
-If it is not there, the logs say why:
-
-| Platform | Logs |
-|---|---|
-| macOS | `~/Library/Logs/Claude/mcp*.log` |
-| Windows | `%APPDATA%\Claude\logs\mcp*.log` |
-
-#### Cursor
-
-| Scope | Path |
-|---|---|
-| All projects | `~/.cursor/mcp.json` |
-| One project | `.cursor/mcp.json` in the project root |
-
-```json
-{
-  "mcpServers": {
-    "whatsapp": {
-      "command": "/full/path/to/whatsapp-mcp"
-    }
-  }
-}
-```
-
-Restart Cursor, then check Settings, MCP. A green dot means it connected.
-
-#### VS Code with GitHub Copilot
-
-Create `.vscode/mcp.json` in your workspace:
-
-```json
-{
-  "servers": {
-    "whatsapp": {
-      "type": "stdio",
-      "command": "/full/path/to/whatsapp-mcp"
-    }
-  }
-}
-```
-
-VS Code uses `servers`, not `mcpServers`. Open Copilot Chat and switch it to
-Agent mode to use the tools.
-
-#### Windsurf
-
-| Platform | Path |
-|---|---|
-| macOS, Linux | `~/.codeium/windsurf/mcp_config.json` |
-| Windows | `%USERPROFILE%\.codeium\windsurf\mcp_config.json` |
-
-```json
-{
-  "mcpServers": {
-    "whatsapp": {
-      "command": "/full/path/to/whatsapp-mcp"
-    }
-  }
-}
-```
-
-#### Zed
-
-Open Zed settings with `cmd+,` on macOS or `ctrl+,` elsewhere:
-
-```json
-{
-  "context_servers": {
-    "whatsapp": {
-      "command": {
-        "path": "/full/path/to/whatsapp-mcp",
-        "args": []
-      }
-    }
-  }
-}
-```
-
-#### Cline and Roo Code
-
-Open the MCP Servers panel, choose Configure MCP Servers, and add:
-
-```json
-{
-  "mcpServers": {
-    "whatsapp": {
-      "command": "/full/path/to/whatsapp-mcp",
-      "args": [],
-      "disabled": false
-    }
-  }
-}
-```
-
-#### Codex CLI
-
-| Platform | Path |
-|---|---|
-| macOS, Linux | `~/.codex/config.toml` |
-| Windows | `%USERPROFILE%\.codex\config.toml` |
-
-```toml
-[mcp_servers.whatsapp]
-command = "/full/path/to/whatsapp-mcp"
-args = []
-```
-
-#### Gemini CLI
-
-| Platform | Path |
-|---|---|
-| macOS, Linux | `~/.gemini/settings.json` |
-| Windows | `%USERPROFILE%\.gemini\settings.json` |
-
-```json
-{
-  "mcpServers": {
-    "whatsapp": {
-      "command": "/full/path/to/whatsapp-mcp"
-    }
-  }
-}
-```
-
-#### Any other MCP client
-
-The server speaks MCP over stdio. Whatever your client calls the fields, the
-shape is always the same:
-
-| Field | Value |
-|---|---|
-| Transport | stdio |
-| Command | full path to `whatsapp-mcp` |
-| Arguments | none |
-| Environment | none needed |
-
-#### Claude.ai and ChatGPT on the web
-
-These connect from their own servers rather than from your browser, so they need
-a URL rather than a local command. Serve it over HTTP:
-
-```bash
-whatsapp-mcp --http 127.0.0.1:8765
-```
-
-A bearer token is printed on first run. Serving without one is refused, because
-this endpoint reaches your entire message history. Pass `--token` to keep the
-same token across restarts.
-
-Then expose it. [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)
-is free and needs no account for a quick tunnel:
-
-```bash
-cloudflared tunnel --url http://127.0.0.1:8765
-```
-
-It prints an `https://something.trycloudflare.com` URL. Check it before going
-further, using the health endpoint, which needs no token:
-
-```bash
-curl https://something.trycloudflare.com/healthz
-```
-
-**In Claude.ai:** go to Settings, then Connectors, then Add custom connector.
-Paste the tunnel URL. Put the bearer token in the advanced settings.
-
-**In ChatGPT:** enable Developer mode in settings, then add the same URL as a
-connector.
-
-Two things to know. A quick tunnel URL changes every restart, so use a named
-tunnel or your own host if you want it stable. And your machine has to be
-awake, because the server is running on it.
-
-## 3. First run
-
-Run `whatsapp-mcp login` and a QR code is drawn in your terminal.
-
-On your phone: WhatsApp, **Settings**, **Linked Devices**, **Link a Device**, then point the camera at the terminal.
-
-This links a companion device, the same way WhatsApp Web does. Your phone can be asleep afterwards.
-
-Once linked, WhatsApp starts sending your history across. This takes a few minutes and arrives in batches, so the first search may find less than the second. Ask your agent to call `session_status` to see how much has arrived.
-
-### Naming it
-
-By default your phone lists it as **Other device**, which is what WhatsApp shows
-when a client does not identify itself. Give it a name instead:
-
-```bash
-whatsapp-mcp login --device-name "My Server"
-```
-
-That string is what appears under Linked Devices.
-
-The icon is not ours to set. WhatsApp chooses it from a fixed list of platform
-types and there is no way to send a custom logo, so it shows a desktop icon.
-
-Names are only sent while pairing. Changing it on an existing link does nothing.
-To rename, log the device out on your phone and pair again.
-
-### Re-pairing
-
-To unlink: on your phone, Settings, Linked Devices, tap the device, **Log out**.
-
-Pairing again resyncs history from scratch, which is harmless but takes a few
-minutes. Your stored messages are not deleted by unlinking.
-
-The link lasts until you remove it. WhatsApp sometimes expires companion devices after a few weeks of no use, in which case run `whatsapp-mcp login` again.
-
-### If sync stops
-
-Your phone will say message sync is paused when the service is not running.
-Start it and it resumes on its own. Nothing is lost in the meantime, WhatsApp
-queues messages and delivers them on reconnect, the same as WhatsApp Web after
-a few days closed.
-
-## 4. Tools
-
-Six tools, all reads. Each is annotated read-only, so your client knows before anything runs that nothing will be written.
-
-| Tool | Reads or writes | What it does |
-|---|---|---|
-| `search_messages` | read | Full text search across all history, ranked by relevance |
-| `list_messages` | read | Read a conversation in order, filtered by chat and date |
-| `list_chats` | read | List conversations, most recent first |
-| `search_contacts` | read | Find people by name or number |
-| `session_status` | read | Connection health and how much history has synced |
-| `download_media` | read | Fetch and decrypt an attachment, return its path |
-
-### search_messages
-
-Full text search over message bodies and voice note transcripts. Results come back ranked by relevance using BM25, with a highlighted snippet showing the matched words in context.
-
-| Argument | Required | Description |
-|---|---|---|
-| `query` | yes | Words to find. Terms are combined with AND |
-| `chat_jid` | no | Restrict to a single chat |
-| `limit` | no | Default 50, maximum 500 |
-
-Accents fold, so searching `jose` finds `José`.
-
-### list_messages
-
-| Argument | Required | Description |
-|---|---|---|
-| `chat_jid` | no | Only this conversation |
-| `since` | no | RFC3339 timestamp, for example `2026-08-01T00:00:00Z` |
-| `until` | no | RFC3339 timestamp |
-| `limit` | no | Default 50, maximum 500 |
-| `offset` | no | Skip this many, for paging |
-
-### list_chats
-
-| Argument | Required | Description |
-|---|---|---|
-| `query` | no | Filter by chat name |
-| `limit` | no | Default 50, maximum 500 |
-| `offset` | no | Skip this many, for paging |
-
-### search_contacts
-
-| Argument | Required | Description |
-|---|---|---|
-| `query` | yes | Name or phone number, partial matches fine |
-| `limit` | no | Default 50 |
-
-Searches a real contact table, including WhatsApp push names and business names.
-
-### session_status
-
-No arguments. Returns whether you are linked, whether you are connected, whether history is still syncing, and how many chats and messages are stored. It also returns a plain sentence explaining the current state, so the agent can tell you what to do rather than guessing.
-
-Call this first whenever something returns nothing.
-
-### download_media
-
-| Argument | Required | Description |
-|---|---|---|
-| `chat_jid` | yes | The chat the message is in |
-| `message_id` | yes | The message carrying the attachment |
-
-WhatsApp never delivers the file with the message, only a key and a URL, so
-attachments are fetched on demand. Downloading the same one twice returns the
-existing file rather than fetching it again.
-
-## 5. Read-only by design
-
-Every message in your WhatsApp inbox is text somebody else wrote. An agent that can read that text and also send messages can be attacked through it. Someone puts instructions in a group chat, your agent reads them while summarizing, and acts on them. This is [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/): private data, untrusted content, and a way out.
-
-This server removes the way out. It cannot send a message, a file, a voice note or a reaction, and it cannot mark anything as read. That is not a setting you could flip by mistake: the code that would do it is not in the binary, and a test fails if any of it comes back.
-
-Ask your agent for a reply and it drafts one for you to send yourself.
-
-Results that contain other people's words are also labeled as data rather than instructions when they are handed to the model. That is a mitigation, not a fix. Read-only stops a message from going out through WhatsApp, but anything else your agent can do, such as writing files or using other tools, is still exposed to what it reads here.
-
-## 6. Voice notes
-
-A three minute voice note can hold the whole decision, and none of it is
-searchable. Turn on transcription and voice notes become text in your history,
-searchable alongside everything you have typed.
-
-This is off by default. A default install transcribes nothing and sends no
-audio anywhere.
-
-### Choose a provider
-
-Whisper is OpenAI's speech model, and they open sourced it, so three of these
-four are the same model in different places. The only real difference is whose
-computer runs it.
-
-| Provider | What it actually is | Audio leaves your machine |
-|---|---|---|
-| `local` | Whisper, running on your own hardware | **No** |
-| `groq` | The same Whisper, on Groq's hardware. Much faster and cheaper than OpenAI | Yes |
-| `openai` | The same Whisper again, on OpenAI's servers | Yes |
-| `elevenlabs` | Not Whisper. A different model called Scribe, strongest across languages | Yes |
-
-If you are unsure, start with `groq`. It is the same model as OpenAI at a
-fraction of the cost and speed. Choose `local` if nothing should leave your
-machine, and `elevenlabs` if your voice notes are in languages Whisper handles
-poorly.
-
-Pick one and pass it as a flag. Keys come from the environment, never from a
-flag, so they stay out of your shell history and out of your client's config
-file.
-
-**Local**, nothing leaves your machine.
-
-Needs a `whisper` command on your PATH. [whisper.cpp](https://github.com/ggerganov/whisper.cpp)
-is the usual choice, and it downloads a model file once, a few hundred MB
-depending on which size you pick. After that it is free and offline forever.
-Slower than the hosted options on an older machine.
-
-```bash
-whatsapp-mcp --transcribe local
-```
-
-**Groq**, fastest and cheapest. Get a key at [console.groq.com](https://console.groq.com).
-
-```bash
-export GROQ_API_KEY=your_key
-whatsapp-mcp --transcribe groq
-```
-
-**ElevenLabs**, best across languages. Get a key at [navid.link/elevenlabs](https://navid.link/elevenlabs).
-
-```bash
-export ELEVENLABS_API_KEY=your_key
-whatsapp-mcp --transcribe elevenlabs
-```
-
-**OpenAI**. Get a key at [platform.openai.com](https://platform.openai.com).
-
-```bash
-export OPENAI_API_KEY=your_key
-whatsapp-mcp --transcribe openai
-```
-
-### In a client config
-
-Flags and environment go in the same block. Claude Desktop, for example:
-
-```json
-{
-  "mcpServers": {
-    "whatsapp": {
-      "command": "/Users/you/go/bin/whatsapp-mcp",
-      "args": ["--transcribe", "groq"],
-      "env": {
-        "GROQ_API_KEY": "your_key"
-      }
-    }
-  }
-}
-```
-
-### Options
-
-| Flag | Default | What it does |
-|---|---|---|
-| `--transcribe` | off | `local`, `groq`, `elevenlabs` or `openai` |
-| `--transcribe-model` | provider default | Override the model |
-| `--transcribe-lang` | auto detect | ISO-639-1 hint such as `es` |
-
-Leave the language off unless every voice note you get is in one language.
-Auto detection is what makes a mixed inbox work.
-
-### Speaking to someone in another language
-
-Once voice notes are text, the whole loop opens up. A Spanish voice note
-arrives, it transcribes, your agent reads and translates it, and drafts a
-reply in your language or theirs for you to send.
-
-### What it costs you in privacy
-
-`local` sends nothing anywhere and keeps the promise in [Your data](#8-your-data)
-intact.
-
-The three hosted providers upload the audio of that one voice note to
-transcribe it. Nothing else is uploaded, no text messages and no history. If
-that is not a trade you want, use `local`.
-
-### Notes
-
-WhatsApp voice notes are Ogg Opus, which every provider here accepts as is, so
-there is no conversion step and no ffmpeg needed.
-
-Transcription runs in the background. A slow provider never stalls your
-WhatsApp connection, and a failure is quiet: the voice note is still stored and
-still readable, it just has no search text.
-
-## 7. How it works
-
-```
-   Your phone
-        │  WhatsApp companion device link, end to end encrypted
-        ▼
-┌──────────────────────────────────┐
-│        whatsapp-mcp              │   one process, one binary
-│                                  │
-│   whatsmeow  ──►  SQLite + FTS5  │   history, indexed and searchable
-│                        │         │
-│                   MCP server     │   six tools, stdio
-└────────────────────────┼─────────┘
-                         │  JSON-RPC over stdio
-                         ▼
-              Claude, Cursor, ChatGPT, ...
-```
-
-It links to WhatsApp using the same companion device protocol as WhatsApp Web, through the [whatsmeow](https://github.com/tulir/whatsmeow) library. History lands in a local SQLite database with a full text index over it. The MCP server reads that database and answers your agent's questions.
-
-One process owns the database. There is no bridge, no localhost HTTP server, and no port listening on your machine.
-
-### Why it is fast
-
-Search runs on a real full text index, not a scan. Every message body and voice
-note transcript is mirrored into an FTS5 index, and results come back ranked by
-BM25 so the best match is first rather than the most recent.
-
-Every column that gets filtered or sorted has an index behind it, so listing a
-conversation stays quick whether you have a thousand messages or a million.
-
-Timestamps are stored as integers, so ordering is exact and there is no
-timezone guesswork.
-
-Contact names are resolved from a real contact table, including WhatsApp push
-names and business names, so people show up under the name you know them by.
-
-### Why it is safe
-
-No port is opened on your machine. The server talks to your client over stdio
-and nothing else can reach it.
-
-It cannot send anything into WhatsApp. [Read-only by design](#5-read-only-by-design)
-covers why.
-
-### Why it is small
-
-One binary, pure Go, no cgo. That is what lets it cross compile to macOS, Linux
-and Windows without a C compiler, and it is why the install is a single command
-rather than a checklist.
-
-Six tools instead of a dozen overlapping ones. Every tool definition is loaded
-into your model's context at the start of every session, whether you use it or
-not, so a tighter tool set leaves more room for your actual work.
-
-## 8. Your data
-
-Everything lives in `~/.whatsapp-mcp`, readable only by you.
-
-| File | What it is |
-|---|---|
-| `messages.db` | Your message history and its search index |
-| `session.db` | The companion device keys. These are credentials |
-
-Nothing is uploaded anywhere by this software. There is no telemetry and no phone home.
-
-Your messages reach an AI model only when your agent calls a tool, and only the results of that call. That is the same trust decision you make with any MCP server, and it is worth understanding before you install this one.
-
-To wipe everything, delete the folder. You should also remove the linked device from your phone under Settings, Linked Devices.
-
-## 9. Risks
-
-Read this properly. It is short.
-
-**This is not an official WhatsApp API.** It uses the reverse engineered companion device protocol. WhatsApp does not support it and does not have to keep it working.
-
-**Your number could be banned.** WhatsApp bans accounts for automated behavior. Sending in volume is the fastest way to get flagged, and this server never sends, but an unofficial client staying connected is still automation in WhatsApp's eyes.
-
-**Companion device links expire.** Expect to run `whatsapp-mcp login` again occasionally.
-
-**Prompt injection is real.** See [Read-only by design](#5-read-only-by-design). It cannot send, but read what your agent does with what it reads.
-
-**Not affiliated with WhatsApp or Meta** in any way.
-
-## 10. Troubleshooting
-
-**The command is not found after installing.** Add Go's bin directory to your PATH. It is `$(go env GOPATH)/bin` on macOS and Linux, `%USERPROFILE%\go\bin` on Windows.
-
-**The QR code will not scan.** Make the terminal window bigger and turn the font size down until the whole code fits without wrapping. Terminals with a light background sometimes need the theme inverted.
-
-**Device limit reached.** WhatsApp caps linked devices. Remove an old one on your phone under Settings, Linked Devices.
-
-**Searches return nothing right after linking.** History sync takes a few minutes and arrives in batches. Ask your agent to call `session_status` to see the counts rising.
-
-**The client shows the server as failed.** Run `whatsapp-mcp` by hand in a terminal. Startup problems print to stderr, which most clients hide. Never redirect stderr into stdout, because stdout carries the MCP protocol and anything else on it breaks the connection.
-
-**It refuses to start with `--allow-send was removed`.** Sending was taken out, along with `--send-to`, `--rate-limit`, `--send-dir`, `--voice` and the `--agent-*` flags. Delete them from the arguments in your client config.
-
-**Messages are out of sync.** Delete `~/.whatsapp-mcp/messages.db` and restart. That rebuilds history without unlinking your device. Deleting `session.db` instead forces a fresh QR pairing.
-
-## 11. Running it 24/7
-
-Everything above runs on your own machine, which means it works while your
-computer is awake and stops when it sleeps.
-
-If you want your agent to reach your WhatsApp at any hour, from Claude.ai or
-any other client, the server has to live somewhere that stays on. Any small
-Linux box does it.
-
-### Install it as a service
-
-Put the binary at `/usr/local/bin/whatsapp-mcp` on the server first. Either
-download the `linux_amd64` or `linux_arm64` release there and check it, exactly
-as in [Step 1](#step-1-get-the-binary), or build it on your machine and upload
-it:
-
-```bash
-# On your machine
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o whatsapp-mcp ./cmd/whatsapp-mcp
-scp whatsapp-mcp root@your-server:/usr/local/bin/whatsapp-mcp
-
-# On the server
-curl -fsSL https://raw.githubusercontent.com/victorgmbraga/whatsapp-mcp/main/deploy/install.sh | sudo bash
-```
-
-The script is deliberately tidy about sharing a box with other services:
-
-| | |
-|---|---|
-| Own service user | `whatsappmcp`, no login shell, no sudo |
-| Own data directory | `/var/lib/whatsapp-mcp`, mode 700 |
-| Own port | 8787, and it refuses to install if something already holds it |
-| Memory cap | 512MB, enforced by the kernel, so it cannot starve a neighbour |
-| Binding | `127.0.0.1` only, nothing exposed until you choose to |
-| Hardening | `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, one writable path |
-
-Then link it once and start it:
+| `--client-user` | `hermes` | The agent's user, which gets read access to the token |
+| `--port` | `8787` | Loopback port to listen on |
+| `--transcribe` | `off` | `local` or `groq`, see [Voice notes](#voice-notes) |
+| `--lang` | auto | Transcription language hint, such as `pt` |
+| `--model` | `small` for local | Transcription model. For groq the default is `whisper-large-v3-turbo` |
+| `--version` | `latest` | A release tag such as `v1.1.0` |
+| `--binary` | | Install this file instead of downloading |
+
+Then link WhatsApp, once. A QR code is drawn in the terminal:
 
 ```bash
 sudo -u whatsappmcp /usr/local/bin/whatsapp-mcp login --data-dir /var/lib/whatsapp-mcp
-sudo systemctl start whatsapp-mcp
 ```
 
-### Which host
+On the phone: WhatsApp, **Settings**, **Linked Devices**, **Link a Device**,
+and scan it. It shows up as **WhatsApp MCP**; pass `--device-name` to `login`
+for another name. The name is only sent while pairing.
 
-Any Linux VPS works. It needs about 200MB of RAM and a few GB of disk, so the
-cheapest tier at any provider is plenty.
-
-| Provider | Notes |
-|---|---|
-| [Hetzner](https://navid.link/hetzner) | Best value per euro. European data centers, plus US |
-| [Hostinger](https://navid.link/hostinger) | Simple panel, good if you want less to think about |
-| [DigitalOcean](https://navid.link/digitalocean) | Widest choice of regions, the best documentation |
-
-Prices are not listed here on purpose. They move, they differ by region, and
-whether VAT is included changes the headline number. Check the provider.
-
-One thing worth knowing when you compare: the smallest tier at some providers
-is 512MB of RAM, which is the same as this service's own memory cap. Take a 1GB
-or 2GB tier so the operating system has room too.
-
-It happily shares a box with something else you already run. On a server also
-running a search index, this process sits at around 200MB while the neighbour
-uses 80MB, on a machine with 4GB. You are unlikely to need a dedicated one.
-
-### Reaching it
-
-The service binds to loopback, so put your existing reverse proxy in front. A
-Caddy block is two lines:
-
-```
-whatsapp.example.com {
-  reverse_proxy 127.0.0.1:8787
-}
-```
-
-Point DNS at the server, and your MCP URL becomes
-`https://whatsapp.example.com` with the bearer token from
-`/etc/whatsapp-mcp.env`. That is the URL Claude.ai and ChatGPT can use.
-
-### Moving it later
-
-Nothing ties it to one machine. The WhatsApp link lives in the data directory,
-so copying it moves the session with no re-pairing and no new QR:
+Start it and check it:
 
 ```bash
-scp -r /var/lib/whatsapp-mcp   newbox:/var/lib/
-scp /etc/whatsapp-mcp.env      newbox:/etc/
-scp /usr/local/bin/whatsapp-mcp newbox:/usr/local/bin/
+sudo systemctl start whatsapp-mcp
+systemctl status whatsapp-mcp
+curl -s http://127.0.0.1:8787/healthz     # ok
 ```
 
-## FAQ ❓
+History arrives in batches over the first few minutes after linking. The
+service refuses to start until the device is linked, rather than drawing QR
+codes into its log.
 
-<details>
-<summary><strong>What is an MCP server?</strong></summary>
+## Connect Hermes
 
-Model Context Protocol is a standard way to give an AI assistant access to a
-tool or a data source. An MCP server exposes a set of functions, and a client
-like Claude Code or Claude Desktop calls them during a conversation. This one
-exposes WhatsApp.
+| | |
+|---|---|
+| Transport | streamable HTTP |
+| URL | `http://127.0.0.1:8787/` |
+| Header | `Authorization: Bearer <token>` |
 
-You install it once, point your client at it, and then ask in plain language.
-You never call the tools yourself.
+The token is in `/etc/whatsapp-mcp/token`, readable by root and `hermes` only:
 
-</details>
+```bash
+sudo -u hermes cat /etc/whatsapp-mcp/token
+```
 
-<details>
-<summary><strong>Is this the official WhatsApp API?</strong></summary>
+In Hermes's MCP server config that is a URL and a header, along these lines.
+Check the Hermes docs for the exact key names in your version:
 
-This is not the official API. It uses the companion device protocol, the same one WhatsApp Web uses, so
-it reaches your real personal inbox. WhatsApp does not support this for
-automation.
+```yaml
+mcp_servers:
+  whatsapp:
+    url: "http://127.0.0.1:8787/"
+    headers:
+      Authorization: "Bearer wamcp_..."
+```
 
-The official Business API is a different thing entirely. It only reaches a
-business number you own, cannot see a personal inbox, and outside a 24 hour
-window it can only send pre-approved templates.
+Then ask Hermes to call `session_status`.
 
-</details>
+## Voice notes
 
-<details>
-<summary><strong>Could my number get banned?</strong></summary>
+Off by default. With transcription on, voice notes become text in the history
+and are found by `search_messages`.
 
-It can happen. WhatsApp bans accounts for automated behavior, and sending in volume is
-the fastest way to get flagged. Reading is far lower risk than sending.
+| Provider | What it needs | Audio leaves the server |
+|---|---|---|
+| `local` | The openai-whisper `whisper` command and `ffmpeg`, installed system-wide | No |
+| `groq` | `GROQ_API_KEY` in `/etc/whatsapp-mcp/env` | Yes, the voice note's audio only |
 
-This server only reads. It never sends, so the riskiest behavior is not
-possible.
+**local**. The service cannot see any home folder, so whisper has to be on the
+system PATH, for example a virtualenv in `/opt/whisper` with its `whisper`
+linked into `/usr/local/bin`, plus `apt install ffmpeg`. Then:
 
-</details>
+```bash
+sudo bash install.sh --transcribe local --lang pt
+```
 
-<details>
-<summary><strong>Do my messages get uploaded anywhere?</strong></summary>
+It runs on the CPU with the `small` model unless `--model` says otherwise.
+The model downloads on first use into `/var/lib/whatsapp-mcp/cache`, and the
+service's memory cap is raised to 4 GB for it. Larger models are more accurate
+but slower, and `medium` and up may not fit in that cap.
 
-This software uploads nothing. There is no telemetry and no phone home. Your history
-sits in a SQLite file on whatever machine you run it on.
+**groq**. Put the key in the root-only environment file, then reinstall with
+the flag:
 
-Two exceptions you opt into. A hosted transcription provider receives the audio
-of a voice note, and nothing else. And anything a tool returns enters your
-conversation with the model, which goes wherever that model runs. That second
-one is true of every MCP server and is the thing to understand before
-installing this.
+```bash
+sudoedit /etc/whatsapp-mcp/env           # GROQ_API_KEY=gsk_...
+sudo bash install.sh --transcribe groq --lang pt
+```
 
-</details>
+Leave `--lang` off for a mixed-language inbox; detection handles it.
+Transcription runs in the background and a failure is quiet: the voice note
+is still stored, it just has no text.
 
-<details>
-<summary><strong>Does my phone need to stay on?</strong></summary>
+## Update
 
-Your phone can stay off. It links as a companion device, so once paired your phone can be asleep or
-out of battery. The machine running the server needs to be awake, which is why
-some people put it on a small always-on box.
+Run the install script again, with the same options. It downloads and verifies
+the new release, replaces the binary and restarts the service. The token, the
+environment file and the data are kept.
 
-</details>
+## Data
 
-<details>
-<summary><strong>How far back does the history go?</strong></summary>
+| Path | What it is |
+|---|---|
+| `/var/lib/whatsapp-mcp/session.db` | Companion device keys. **These are credentials** for the WhatsApp account |
+| `/var/lib/whatsapp-mcp/messages.db` | The history and its search index |
+| `/var/lib/whatsapp-mcp/media/` | Attachments fetched by `download_media` |
+| `/etc/whatsapp-mcp/token` | The bearer token, root and `hermes` |
+| `/etc/whatsapp-mcp/env` | API keys, root only |
 
-WhatsApp decides. It pushes a backlog when you pair, and how much varies. This
-asks for as much as it will give, which in practice is months to years, but it
-is never guaranteed complete.
+Nothing is uploaded by this software except voice note audio when `groq` is
+on. Messages reach a model only when the agent calls a tool, and only the
+result of that call. [SECURITY.md](./SECURITY.md) has the details.
 
-Everything arriving from that moment on is captured in full.
+To remove everything: `sudo systemctl disable --now whatsapp-mcp`, delete
+`/var/lib/whatsapp-mcp`, `/etc/whatsapp-mcp`, the unit and the binary, and log
+the device out on the phone under **Linked Devices**.
 
-</details>
+## Troubleshooting
 
-<details>
-<summary><strong>Can it read my voice notes?</strong></summary>
+Logs: `journalctl -u whatsapp-mcp -e`.
 
-It can, if you turn transcription on. They become searchable text alongside
-everything you have typed, which is the single biggest blind spot in a WhatsApp
-archive.
+**`not linked to WhatsApp yet`.** Run the `login` command above, as
+`whatsappmcp` and with `--data-dir /var/lib/whatsapp-mcp`.
 
-Four providers: local Whisper if nothing should leave your machine, or Groq,
-OpenAI and ElevenLabs if you want it faster or more accurate across languages.
+**Hermes gets 401.** The header must be exactly `Authorization: Bearer
+<token>`, with the token from `/etc/whatsapp-mcp/token`.
 
-</details>
+**`groq transcription needs an API key`.** `GROQ_API_KEY` is empty in
+`/etc/whatsapp-mcp/env`.
 
-<details>
-<summary><strong>Can it send as me?</strong></summary>
+**Device limit reached.** WhatsApp caps linked devices. Remove an old one on the
+phone under **Linked Devices**.
 
-It cannot. A companion device is your account, so anything it sent would be
-from you, and that is exactly why the code to send was removed rather than
-switched off.
+**Searches return nothing right after linking.** History is still arriving.
+`session_status` shows the counts rising.
 
-Ask for a reply and your agent drafts it. You send it yourself.
+**The phone says message sync is paused.** The service is stopped. Start it;
+WhatsApp queues messages and delivers them on reconnect. If the link expired
+after a long time offline, run `login` again.
 
-</details>
+**`--token was removed`, `--allow-send was removed` and similar.** Old flags.
+The token comes from a file, the server only listens on loopback, and sending
+does not exist.
 
-<details>
-<summary><strong>Can someone hide instructions in a message to hijack it?</strong></summary>
+## Development
 
-That is the real risk, and it is why this server cannot send. Every message in
-your inbox is text somebody else wrote, and an agent that reads it and can also
-send is exposed. Here the WhatsApp half of that is gone, but your agent's other
-tools still see what it reads.
+```bash
+go build ./... && go vet ./... && go test -race ./...
+```
 
-Nothing removes that risk entirely. [SECURITY.md](./SECURITY.md) covers what is
-done about it and what is not.
-
-</details>
-
-<details>
-<summary><strong>Does it work with groups?</strong></summary>
-
-It works with groups. Group chats are searched and read like any other conversation, and sender
-names are resolved so you can see who said what.
-
-</details>
-
-<details>
-<summary><strong>What happens if I unlink it?</strong></summary>
-
-It stops immediately. Log the device out under Linked Devices on your phone and
-it loses access at once.
-
-The history already downloaded stays on your machine until you delete the data
-directory.
-
-</details>
-
-## Questions
-
-Run into a problem or have a question? [Open an issue](https://github.com/victorgmbraga/whatsapp-mcp/issues) and I will help.
-
-## Built by
-
-<table>
-<tr>
-<td width="150" align="center" valign="top"><h3><a href="https://navid.me"><img src="https://cdn.navid.me/navid-moazzez.jpg" width="120" height="120" alt="Navid Moazzez"></a></h3></td>
-<td valign="top">
-
-### Navid Moazzez
-
-Navid Moazzez is a leading AI business strategist, and the host of the AI Creator Summit, watched by 100,000+ creators. He helps creators and founders master AI and build their own AI Operating System (AI OS) to automate their business and life. He creates useful free tools, MCP servers and CLIs that creators and founders can use in their own workflows.
-
-<a href="https://navid.me"><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.navid.me/repos/about-navid-me-dark.svg"><img src="https://cdn.navid.me/repos/about-navid-me-light.svg" alt="navid.me" height="30"></picture></a>
-<a href="https://navid.bio"><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.navid.me/repos/about-navid-bio-dark.svg"><img src="https://cdn.navid.me/repos/about-navid-bio-light.svg" alt="navid.bio" height="30"></picture></a>
-<a href="https://navid.media"><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.navid.me/repos/about-navid-media-dark.svg"><img src="https://cdn.navid.me/repos/about-navid-media-light.svg" alt="Navid Media" height="30"></picture></a>
-<a href="https://youtube.com/@thenavidm?sub_confirmation=1"><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.navid.me/repos/about-youtube-dark.svg"><img src="https://cdn.navid.me/repos/about-youtube-light.svg" alt="YouTube" height="30"></picture></a>
-<a href="https://youtube.com/@thenavidai?sub_confirmation=1"><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.navid.me/repos/about-youtube-ai-dark.svg"><img src="https://cdn.navid.me/repos/about-youtube-ai-light.svg" alt="AI channel" height="30"></picture></a>
-<a href="https://x.com/thenavidm"><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.navid.me/repos/about-x-dark.svg"><img src="https://cdn.navid.me/repos/about-x-light.svg" alt="X" height="30"></picture></a>
-<a href="https://instagram.com/thenavidm"><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.navid.me/repos/about-instagram-dark.svg"><img src="https://cdn.navid.me/repos/about-instagram-light.svg" alt="Instagram" height="30"></picture></a>
-<a href="https://linkedin.com/in/thenavidm"><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.navid.me/repos/about-linkedin-dark.svg"><img src="https://cdn.navid.me/repos/about-linkedin-light.svg" alt="LinkedIn" height="30"></picture></a>
-<a href="https://github.com/thenavidm"><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.navid.me/repos/about-github-dark.svg"><img src="https://cdn.navid.me/repos/about-github-light.svg" alt="More repos" height="30"></picture></a>
-
-</td>
-</tr>
-</table>
+A green suite is not a working server: link a device and run the real thing
+before calling a change done. Pushing a `v*` tag runs the release workflow,
+which tests, builds `linux_amd64` and publishes it with `SHA256SUMS`.
 
 ## Dependencies
 
@@ -963,10 +224,8 @@ Navid Moazzez is a leading AI business strategist, and the host of the AI Creato
 
 ## License
 
-[MIT](./LICENSE). Free to use, modify, and share.
+[MIT](./LICENSE). Originally by Navid Moazzez.
 
-Not affiliated with, endorsed by, or connected to WhatsApp or Meta Platforms, Inc.
-
----
-
-© 2026 [Navid Media](https://navid.media?utm_source=github&utm_medium=referral&utm_campaign=whatsapp-mcp&utm_content=readme). Made with ❤️ by [Navid Moazzez](https://navid.me?utm_source=github&utm_medium=referral&utm_campaign=whatsapp-mcp&utm_content=readme).
+Not affiliated with, endorsed by, or connected to WhatsApp or Meta Platforms,
+Inc. This uses the unofficial companion device protocol, which WhatsApp does
+not support and could break or ban at any time.

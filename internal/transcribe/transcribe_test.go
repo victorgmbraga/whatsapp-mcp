@@ -25,17 +25,25 @@ func TestUnknownProviderNamesTheValidOnes(t *testing.T) {
 	if err == nil {
 		t.Fatal("want an error for an unknown provider")
 	}
-	for _, want := range []string{"local", "groq", "openai", "elevenlabs"} {
+	for _, want := range []string{"local", "groq"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the error should list %q as a choice, got %q", want, err)
 		}
 	}
 }
 
-func TestHostedProvidersRequireAKey(t *testing.T) {
-	for _, p := range []string{"groq", "openai", "elevenlabs"} {
-		if _, err := New(Config{Provider: p}); err == nil {
-			t.Errorf("%s should refuse to start without an API key", p)
+func TestGroqRequiresAKey(t *testing.T) {
+	if _, err := New(Config{Provider: "groq"}); err == nil {
+		t.Error("groq should refuse to start without an API key")
+	}
+}
+
+// Only local and groq are kept. The others must be refused, not silently
+// treated as off.
+func TestRemovedProvidersAreRefused(t *testing.T) {
+	for _, p := range []string{"openai", "elevenlabs", "eleven"} {
+		if _, err := New(Config{Provider: p, APIKey: "k"}); err == nil {
+			t.Errorf("%s was removed and should be refused", p)
 		}
 	}
 }
@@ -76,42 +84,6 @@ func TestGroqSendsTheExpectedRequest(t *testing.T) {
 	}
 }
 
-// ElevenLabs uses different field names from the OpenAI shaped providers.
-func TestElevenLabsUsesItsOwnFieldNames(t *testing.T) {
-	var seen *http.Request
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = r.ParseMultipartForm(1 << 20)
-		seen = r
-		w.Write([]byte(`{"text":"transcribed"}`))
-	}))
-	defer srv.Close()
-
-	tr := &elevenLabs{apiKey: "k", model: "scribe_v2", language: "es"}
-	// Point it at the test server by exercising the shared helpers directly.
-	body, ct, err := multipartAudio([]byte("audio"), "voice-note.ogg", "file",
-		map[string]string{"model_id": tr.model, "language_code": tr.language})
-	if err != nil {
-		t.Fatalf("build request: %v", err)
-	}
-	req, _ := http.NewRequest(http.MethodPost, srv.URL, body)
-	req.Header.Set("Authorization", "Bearer "+tr.apiKey)
-	req.Header.Set("Content-Type", ct)
-
-	text, err := decodeText2(httpClient.Do(req))("elevenlabs")
-	if err != nil {
-		t.Fatalf("transcribe: %v", err)
-	}
-	if text != "transcribed" {
-		t.Errorf("want the transcript, got %q", text)
-	}
-	if got := seen.FormValue("model_id"); got != "scribe_v2" {
-		t.Errorf("elevenlabs takes model_id, got %q", got)
-	}
-	if got := seen.FormValue("language_code"); got != "es" {
-		t.Errorf("elevenlabs takes language_code, got %q", got)
-	}
-}
-
 func TestApiErrorsAreReadable(t *testing.T) {
 	cases := []struct {
 		status int
@@ -138,23 +110,6 @@ func TestApiErrorsAreReadable(t *testing.T) {
 		if !strings.Contains(err.Error(), c.want) {
 			t.Errorf("status %d: want an error mentioning %q, got %q", c.status, c.want, err)
 		}
-	}
-}
-
-// Multichannel responses come back under transcripts rather than text.
-func TestMultichannelResponseIsHandled(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"transcripts":[{"text":"first"},{"text":"second"}]}`))
-	}))
-	defer srv.Close()
-
-	tr := &openAICompatible{label: "groq", endpoint: srv.URL, apiKey: "k", model: "m"}
-	text, err := tr.Transcribe(context.Background(), []byte("a"), "a.ogg")
-	if err != nil {
-		t.Fatalf("transcribe: %v", err)
-	}
-	if text != "first\nsecond" {
-		t.Errorf("want both channels joined, got %q", text)
 	}
 }
 

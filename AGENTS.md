@@ -5,10 +5,13 @@ For agents editing this repository. Users read the README.
 ## What this is
 
 A Go binary that links to WhatsApp as a companion device, the same protocol
-WhatsApp Web uses, and exposes its history over MCP, read-only. It is distributed
-as prebuilt binaries on GitHub Releases, with a `SHA256SUMS` file, or built with
-`go install`. There is no npm package: the old one downloaded the upstream
-author's binaries, which can still send.
+WhatsApp Web uses, and exposes its history over MCP, read-only.
+
+It has exactly one deployment: a Linux x86_64 server (srv2144729) where it runs
+as the systemd service `whatsapp-mcp`, user `whatsappmcp`, and serves the
+Hermes agent, user `hermes`, over HTTP on 127.0.0.1:8787. `deploy/install.sh`
+sets that up from a GitHub Release of this repository, checked against
+`SHA256SUMS`. There is no npm package and no build for other platforms.
 
 ```
 cmd/whatsapp-mcp/     entry point
@@ -38,6 +41,12 @@ auto-reply, no spoken replies, no flag that turns any of it on. Reasons:
 That covers anything that writes into WhatsApp under the user's name: messages,
 uploads, reactions, edits, deletions, read receipts, typing indicators, group
 changes. When a user wants a reply, the model drafts it and the user sends it.
+
+**The agent never gets the service's files.** The two run as different users
+on purpose: `session.db` is a live credential, and an agent that can read it
+can send through another client. Keep HTTP on loopback with a token read from a
+file, and return attachment contents, not paths. Do not add a stdio mode, a
+`--token` flag or a non-loopback listener.
 
 **The test is the defence, not the README.** `internal/wa/readonly_test.go`
 fails if any whatsmeow write call appears in the source, and
