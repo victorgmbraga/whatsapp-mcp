@@ -2,11 +2,17 @@
 
 | Component | Version | Last Updated |
 |-----------|---------|--------------|
-| whatsapp-mcp | 1.0.0 | 2026-12-11 |
+| whatsapp-mcp | 1.1.0 | 2026-12-11 |
 
 ---
 
 ## Unreleased
+
+---
+
+## 1.1.0
+
+Released 2026-12-11.
 
 ### Fixed: messages are recorded the way they read on the phone
 
