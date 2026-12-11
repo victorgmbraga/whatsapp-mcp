@@ -8,6 +8,48 @@
 
 ## Unreleased
 
+### Fixed: messages are recorded the way they read on the phone
+
+History reaches a linked device once, while it is being linked, so these were
+fixed before the first link on the server rather than after.
+
+- An edit corrected nothing: it was stored as a blank message of its own and
+  the original kept the old text. Edits now replace the original's text and
+  mark it `edited`. Only the author's edits count, as on the phone.
+- A deletion left the deleted text readable, next to a stray
+  `[message deleted]` line. The message now disappears, and its text,
+  transcript and downloaded attachment are erased.
+- WhatsApp's own bookkeeping (disappearing-message timers, key exchanges,
+  history sync notices) was stored as blank messages. It is now dropped.
+- In group history the group itself was recorded as the sender whenever the
+  sender was in the message's participant field rather than its key, which is
+  the usual case. The sender is now read from either, and left unknown rather
+  than guessed.
+- History skipped the unwrapping live messages get, so messages in chats with
+  disappearing messages on, and documents sent with a caption, lost their type
+  and attachment. Both paths now unwrap the same way, album items included.
+- Push names in history are now kept, except ones that are a number.
+- Attachments were stored with the full URL and downloaded with its query
+  string cut off, while whatsmeow expects the direct path exactly as WhatsApp
+  issued it. The direct path is now stored and passed whole.
+- `quoted_id` was never filled in. Replies now carry it, plus `quoted_text`,
+  the start of the message they answer.
+- A history sync batch ran under a 30 second budget meant for single
+  messages, so a large one could be cut off partway. It now has 10 minutes.
+
+### Changed: reading
+
+- Reactions are no longer messages. They are attached to the message they
+  react to, one per person, and `list_messages` includes them only with
+  `include_reactions`. Reaction rows written by older versions are hidden.
+- `list_messages` pages with `cursor` instead of `offset`, so messages
+  arriving between calls no longer shift a page. It reports `has_more`,
+  `next_cursor` and the span the page `covered`, and its note says in words
+  when the page is not the whole range.
+- `search_messages` and `list_chats` report `has_more`, and `list_chats` gives
+  `next_offset`. Order no longer varies between calls for messages or chats
+  with the same timestamp.
+
 ### Breaking: one server, one agent
 
 The server now has a single deployment: a Linux server where it runs as its

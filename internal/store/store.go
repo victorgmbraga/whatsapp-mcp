@@ -35,7 +35,19 @@ type Message struct {
 	MsgType    string    `json:"type"`
 	MediaType  string    `json:"media_type,omitempty"`
 	Filename   string    `json:"filename,omitempty"`
-	QuotedID   string    `json:"quoted_id,omitempty"`
+
+	// Edited is true when the text shown is the sender's correction rather
+	// than what they first wrote.
+	Edited bool `json:"edited,omitempty"`
+
+	// QuotedID is the message this one replies to, and QuotedText the start
+	// of it, when that message is stored. Without them a reply like "yes,
+	// that one" says nothing about what it answers.
+	QuotedID   string `json:"quoted_id,omitempty"`
+	QuotedText string `json:"quoted_text,omitempty"`
+
+	// Reactions is filled only when the caller asked for them.
+	Reactions []Reaction `json:"reactions,omitempty"`
 
 	// Snippet is populated by Search only. It shows the matched terms in
 	// context, so the model does not have to pull whole messages to see why
@@ -79,8 +91,42 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
+	if err := migrate(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("upgrade schema: %w", err)
+	}
 
 	return &Store{db: db}, nil
+}
+
+// migrate brings a database made by an older version up to the current
+// schema. CREATE TABLE IF NOT EXISTS leaves an existing table as it was, so a
+// column added since has to be added here.
+func migrate(db *sql.DB) error {
+	rows, err := db.Query(`SELECT name FROM pragma_table_info('messages')`)
+	if err != nil {
+		return err
+	}
+	have := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return err
+		}
+		have[name] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	if !have["edited_at"] {
+		if _, err := db.Exec(`ALTER TABLE messages ADD COLUMN edited_at INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Close releases the database.
@@ -116,6 +162,8 @@ func (s *Store) UpsertContact(ctx context.Context, c Contact) error {
 // StoredMessage is what the WhatsApp layer hands in for persistence.
 type StoredMessage struct {
 	Message
+	// MediaURL holds WhatsApp's direct path for the attachment, the part of
+	// the address whatsmeow needs to fetch it. Older rows hold the full URL.
 	MediaURL   string
 	MediaKey   []byte
 	FileSHA256 []byte
@@ -127,6 +175,16 @@ type StoredMessage struct {
 
 // UpsertMessage records a message. Re-delivery of the same ID updates rather
 // than duplicating, which matters because history sync and live events overlap.
+//
+// Edits and deletions are stored against the original id, and history sync
+// does not promise they arrive after it. So a redelivered original must not
+// undo either one:
+//
+//   - On an edited row the text stays the correction.
+//   - On a deleted row nothing comes back, so the text and the attachment stay
+//     gone.
+//   - A row that an edit or a deletion created before the original arrived
+//     takes the original's details, and its earlier timestamp, from it.
 func (s *Store) UpsertMessage(ctx context.Context, m StoredMessage) error {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO messages (
@@ -135,38 +193,76 @@ func (s *Store) UpsertMessage(ctx context.Context, m StoredMessage) error {
 			file_enc_sha256, file_length, media_path, transcript
 		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(chat_jid, id) DO UPDATE SET
-			content    = CASE WHEN excluded.content    <> '' THEN excluded.content    ELSE messages.content    END,
-			media_path = CASE WHEN excluded.media_path <> '' THEN excluded.media_path ELSE messages.media_path END,
-			transcript = CASE WHEN excluded.transcript <> '' THEN excluded.transcript ELSE messages.transcript END`,
+			content = CASE
+				WHEN messages.deleted = 1 OR messages.edited_at > 0 THEN messages.content
+				WHEN excluded.content <> '' THEN excluded.content
+				ELSE messages.content END,
+			timestamp = CASE
+				WHEN excluded.timestamp > 0 AND excluded.timestamp < messages.timestamp THEN excluded.timestamp
+				ELSE messages.timestamp END,
+			sender_jid = CASE WHEN messages.sender_jid = '' THEN excluded.sender_jid ELSE messages.sender_jid END,
+			msg_type   = CASE WHEN messages.deleted = 0 AND excluded.msg_type  <> '' THEN excluded.msg_type  ELSE messages.msg_type  END,
+			quoted_id  = CASE WHEN messages.deleted = 0 AND excluded.quoted_id <> '' THEN excluded.quoted_id ELSE messages.quoted_id END,
+			media_type      = CASE WHEN messages.deleted = 0 AND messages.media_type = '' THEN excluded.media_type      ELSE messages.media_type      END,
+			filename        = CASE WHEN messages.deleted = 0 AND messages.media_type = '' THEN excluded.filename        ELSE messages.filename        END,
+			media_url       = CASE WHEN messages.deleted = 0 AND messages.media_type = '' THEN excluded.media_url       ELSE messages.media_url       END,
+			media_key       = CASE WHEN messages.deleted = 0 AND messages.media_type = '' THEN excluded.media_key       ELSE messages.media_key       END,
+			file_sha256     = CASE WHEN messages.deleted = 0 AND messages.media_type = '' THEN excluded.file_sha256     ELSE messages.file_sha256     END,
+			file_enc_sha256 = CASE WHEN messages.deleted = 0 AND messages.media_type = '' THEN excluded.file_enc_sha256 ELSE messages.file_enc_sha256 END,
+			file_length     = CASE WHEN messages.deleted = 0 AND messages.media_type = '' THEN excluded.file_length     ELSE messages.file_length     END,
+			media_path = CASE WHEN messages.deleted = 0 AND excluded.media_path <> '' THEN excluded.media_path ELSE messages.media_path END,
+			transcript = CASE WHEN messages.deleted = 0 AND excluded.transcript <> '' THEN excluded.transcript ELSE messages.transcript END`,
 		m.ID, m.ChatJID, m.SenderJID, m.Content, m.Timestamp.Unix(), m.IsFromMe,
 		m.MsgType, m.QuotedID, m.MediaType, m.Filename, m.MediaURL, m.MediaKey,
 		m.FileSHA256, m.FileEncSHA, m.FileLength, m.MediaPath, m.Transcript)
 	return err
 }
 
-// selectMessage is the shared projection. sender_name prefers the address book
-// name, then the business name, then the push name.
-const selectMessage = `
-	SELECT m.id, m.chat_jid,
-	       COALESCE(NULLIF(c.name, ''), NULLIF(cc.full_name, ''), NULLIF(cc.push_name, ''), ''),
-	       m.sender_jid,
-	       COALESCE(NULLIF(ct.full_name, ''), NULLIF(ct.business_name, ''), NULLIF(ct.push_name, ''), ''),
-	       m.content, m.timestamp, m.is_from_me, m.msg_type, m.media_type, m.filename, m.quoted_id
-	FROM messages m
+// messageColumns and messageJoins are the shared projection. Names prefer the
+// address book, then the business name, then the push name.
+//
+// quoted_text is cut to 200 characters, enough to recognise the message a
+// reply answers without pulling it whole. A deleted original says so rather
+// than showing nothing, which would read as a reply to an empty message.
+const messageColumns = `
+	m.id, m.chat_jid,
+	COALESCE(NULLIF(c.name, ''), NULLIF(cc.full_name, ''), NULLIF(cc.business_name, ''), NULLIF(cc.push_name, ''), ''),
+	m.sender_jid,
+	COALESCE(NULLIF(ct.full_name, ''), NULLIF(ct.business_name, ''), NULLIF(ct.push_name, ''), ''),
+	m.content, m.timestamp, m.is_from_me, m.msg_type, m.media_type, m.filename,
+	m.edited_at > 0, m.quoted_id,
+	COALESCE(CASE
+		WHEN q.deleted = 1 THEN '[deleted]'
+		WHEN length(q.content) > 200 THEN substr(q.content, 1, 200) || '…'
+		ELSE q.content END, '')`
+
+const messageJoins = `
 	LEFT JOIN chats    c  ON c.jid  = m.chat_jid
 	LEFT JOIN contacts cc ON cc.jid = m.chat_jid
-	LEFT JOIN contacts ct ON ct.jid = m.sender_jid`
+	LEFT JOIN contacts ct ON ct.jid = m.sender_jid
+	LEFT JOIN messages q  ON m.quoted_id <> '' AND q.chat_jid = m.chat_jid AND q.id = m.quoted_id`
 
-func scanMessages(rows *sql.Rows) ([]Message, error) {
+// visible is what every read filters on. Deleted messages are gone, as they
+// are on the phone. Reactions now live in their own table; rows typed
+// reaction were written by older versions, carry no link to the message they
+// reacted to, and would read as a stray emoji.
+const visible = `m.deleted = 0 AND m.msg_type <> 'reaction'`
+
+// scanMessages reads rows of messageColumns, plus the search snippet when
+// withSnippet is set.
+func scanMessages(rows *sql.Rows, withSnippet bool) ([]Message, error) {
 	defer rows.Close()
-
 	var out []Message
 	for rows.Next() {
 		var m Message
 		var ts int64
-		if err := rows.Scan(&m.ID, &m.ChatJID, &m.ChatName, &m.SenderJID,
+		dest := []any{&m.ID, &m.ChatJID, &m.ChatName, &m.SenderJID,
 			&m.SenderName, &m.Content, &ts, &m.IsFromMe, &m.MsgType,
-			&m.MediaType, &m.Filename, &m.QuotedID); err != nil {
+			&m.MediaType, &m.Filename, &m.Edited, &m.QuotedID, &m.QuotedText}
+		if withSnippet {
+			dest = append(dest, &m.Snippet)
+		}
+		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
 		m.Timestamp = time.Unix(ts, 0).UTC()
@@ -175,18 +271,40 @@ func scanMessages(rows *sql.Rows) ([]Message, error) {
 	return out, rows.Err()
 }
 
-// MessageFilter narrows a message listing.
+// MessageFilter narrows ListMessages.
 type MessageFilter struct {
 	ChatJID string
 	Since   *time.Time
 	Until   *time.Time
 	Limit   int
-	Offset  int
+	// After continues a listing from the last message of the previous page.
+	After *Cursor
+	// IncludeReactions attaches each message's reactions.
+	IncludeReactions bool
 }
 
-// ListMessages returns messages newest first.
-func (s *Store) ListMessages(ctx context.Context, f MessageFilter) ([]Message, error) {
-	var where []string
+// MessagePage is one page of a listing. It says whether there is more,
+// because a page that merely stops reads as the whole conversation.
+type MessagePage struct {
+	Messages []Message
+	HasMore  bool
+	// Next is where the following page starts. Set only when HasMore is.
+	Next *Cursor
+}
+
+// ListMessages returns messages newest first, one page at a time.
+//
+// Pages are keyed on the last message returned, not on an offset. Messages
+// keep arriving while a caller pages, and with an offset every new one pushes
+// the rest along, so a page repeats the end of the previous one or skips a
+// message. The chat and id break ties between messages sent in the same
+// second, which would otherwise land on two pages or on neither.
+//
+// One row more than asked for is fetched to tell whether there is more. That
+// costs an empty call at worst, where a guess could send a caller paging
+// forever or stop it early.
+func (s *Store) ListMessages(ctx context.Context, f MessageFilter) (MessagePage, error) {
+	where := []string{visible}
 	var args []any
 
 	if f.ChatJID != "" {
@@ -201,76 +319,86 @@ func (s *Store) ListMessages(ctx context.Context, f MessageFilter) ([]Message, e
 		where = append(where, "m.timestamp <= ?")
 		args = append(args, f.Until.Unix())
 	}
-	where = append(where, "m.deleted = 0")
+	if a := f.After; a != nil {
+		// (timestamp, chat_jid, id) < cursor, written out so the timestamp
+		// bound can use the index.
+		where = append(where, `m.timestamp <= ? AND (m.timestamp < ? OR m.chat_jid < ? OR (m.chat_jid = ? AND m.id < ?))`)
+		args = append(args, a.Timestamp, a.Timestamp, a.ChatJID, a.ChatJID, a.ID)
+	}
 
-	q := selectMessage + " WHERE " + strings.Join(where, " AND ") +
-		" ORDER BY m.timestamp DESC LIMIT ? OFFSET ?"
-	args = append(args, clampLimit(f.Limit), max(f.Offset, 0))
+	limit := clampLimit(f.Limit)
+	q := "SELECT " + messageColumns + " FROM messages m" + messageJoins +
+		" WHERE " + strings.Join(where, " AND ") +
+		" ORDER BY m.timestamp DESC, m.chat_jid DESC, m.id DESC LIMIT ?"
+	args = append(args, limit+1)
 
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
-		return nil, err
+		return MessagePage{}, err
 	}
-	return scanMessages(rows)
+	msgs, err := scanMessages(rows, false)
+	if err != nil {
+		return MessagePage{}, err
+	}
+
+	page := MessagePage{Messages: msgs}
+	if len(msgs) > limit {
+		page.Messages = msgs[:limit]
+		page.HasMore = true
+		last := page.Messages[limit-1]
+		page.Next = &Cursor{Timestamp: last.Timestamp.Unix(), ChatJID: last.ChatJID, ID: last.ID}
+	}
+	if f.IncludeReactions {
+		if err := s.attachReactions(ctx, page.Messages); err != nil {
+			return MessagePage{}, err
+		}
+	}
+	return page, nil
 }
 
 // Search runs a full-text query across message bodies and voice transcripts,
-// ranked by bm25 rather than returned in arbitrary order.
+// ranked by bm25 rather than returned in arbitrary order. It reports whether
+// more matches exist than were returned.
 //
 // bm25 returns lower values for better matches, so ascending order puts the
 // best match first.
-func (s *Store) Search(ctx context.Context, query, chatJID string, limit int) ([]Message, error) {
+func (s *Store) Search(ctx context.Context, query, chatJID string, limit int) ([]Message, bool, error) {
 	match := ftsQuery(query)
 	if match == "" {
-		return nil, nil
+		return nil, false, nil
 	}
 
-	q := `
-		SELECT m.id, m.chat_jid,
-		       COALESCE(NULLIF(c.name, ''), NULLIF(cc.full_name, ''), NULLIF(cc.business_name, ''), NULLIF(cc.push_name, ''), ''),
-		       m.sender_jid,
-		       COALESCE(NULLIF(ct.full_name, ''), NULLIF(ct.business_name, ''), NULLIF(ct.push_name, ''), ''),
-		       m.content, m.timestamp, m.is_from_me, m.msg_type, m.media_type, m.filename, m.quoted_id,
-		       snippet(messages_fts, 0, '[', ']', '...', 16)
+	q := "SELECT " + messageColumns + `, snippet(messages_fts, 0, '[', ']', '...', 16)
 		FROM messages_fts
-		JOIN messages     m  ON m.rowid = messages_fts.rowid
-		LEFT JOIN chats   c  ON c.jid   = m.chat_jid
-		LEFT JOIN contacts cc ON cc.jid = m.chat_jid
-		LEFT JOIN contacts ct ON ct.jid = m.sender_jid
-		WHERE messages_fts MATCH ? AND m.deleted = 0`
+		JOIN messages m ON m.rowid = messages_fts.rowid` + messageJoins + `
+		WHERE messages_fts MATCH ? AND ` + visible
 	args := []any{match}
 
 	if chatJID != "" {
 		q += " AND m.chat_jid = ?"
 		args = append(args, chatJID)
 	}
+	limit = clampLimit(limit)
 	q += " ORDER BY bm25(messages_fts) LIMIT ?"
-	args = append(args, clampLimit(limit))
+	args = append(args, limit+1)
 
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
-		return nil, fmt.Errorf("search: %w", err)
+		return nil, false, fmt.Errorf("search: %w", err)
 	}
-	defer rows.Close()
-
-	var out []Message
-	for rows.Next() {
-		var m Message
-		var ts int64
-		if err := rows.Scan(&m.ID, &m.ChatJID, &m.ChatName, &m.SenderJID,
-			&m.SenderName, &m.Content, &ts, &m.IsFromMe, &m.MsgType,
-			&m.MediaType, &m.Filename, &m.QuotedID, &m.Snippet); err != nil {
-			return nil, err
-		}
-		m.Timestamp = time.Unix(ts, 0).UTC()
-		out = append(out, m)
+	out, err := scanMessages(rows, true)
+	if err != nil {
+		return nil, false, err
 	}
-	return out, rows.Err()
+	if len(out) > limit {
+		return out[:limit], true, nil
+	}
+	return out, false, nil
 }
 
-// ListChats returns chats most recently active first. A non-empty query
-// filters on name.
-func (s *Store) ListChats(ctx context.Context, query string, limit, offset int) ([]Chat, error) {
+// ListChats returns chats most recently active first, and whether there are
+// more. A non-empty query filters on name.
+func (s *Store) ListChats(ctx context.Context, query string, limit, offset int) ([]Chat, bool, error) {
 	// A one to one chat carries no name of its own. WhatsApp never sends one,
 	// because the name belongs to the person rather than the conversation, so
 	// it has to come from the address book. Without this join a freshly synced
@@ -304,12 +432,15 @@ func (s *Store) ListChats(ctx context.Context, query string, limit, offset int) 
 		like := "%" + query + "%"
 		args = append(args, like, like, like, like)
 	}
-	q += ` ORDER BY c.last_message_time DESC LIMIT ? OFFSET ?`
-	args = append(args, clampLimit(limit), max(offset, 0))
+	// jid breaks ties, so chats active in the same second keep one order
+	// from page to page.
+	limit = clampLimit(limit)
+	q += ` ORDER BY c.last_message_time DESC, c.jid LIMIT ? OFFSET ?`
+	args = append(args, limit+1, max(offset, 0))
 
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
 
@@ -318,12 +449,18 @@ func (s *Store) ListChats(ctx context.Context, query string, limit, offset int) 
 		var c Chat
 		var ts int64
 		if err := rows.Scan(&c.JID, &c.Name, &c.IsGroup, &ts); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		c.LastSeen = time.Unix(ts, 0).UTC()
 		out = append(out, c)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	if len(out) > limit {
+		return out[:limit], true, nil
+	}
+	return out, false, nil
 }
 
 // SearchContacts looks in the contact table, not in chat names.
@@ -358,7 +495,7 @@ func (s *Store) SearchContacts(ctx context.Context, query string, limit int) ([]
 // Counts reports how much history is stored, for the session health tool.
 func (s *Store) Counts(ctx context.Context) (chats, messages int64, err error) {
 	err = s.db.QueryRowContext(ctx,
-		`SELECT (SELECT COUNT(*) FROM chats), (SELECT COUNT(*) FROM messages)`).
+		`SELECT (SELECT COUNT(*) FROM chats), (SELECT COUNT(*) FROM messages m WHERE `+visible+`)`).
 		Scan(&chats, &messages)
 	return
 }
@@ -409,7 +546,7 @@ func (s *Store) GetMedia(ctx context.Context, chatJID, messageID string) (Media,
 	err := s.db.QueryRowContext(ctx, `
 		SELECT media_type, media_url, media_key, file_sha256, file_enc_sha256,
 		       file_length, filename, media_path
-		FROM messages WHERE chat_jid = ? AND id = ?`, chatJID, messageID).
+		FROM messages WHERE chat_jid = ? AND id = ? AND deleted = 0`, chatJID, messageID).
 		Scan(&m.MediaType, &m.MediaURL, &m.MediaKey, &m.FileSHA256, &m.FileEncSHA,
 			&m.FileLength, &m.Filename, &m.MediaPath)
 	if err == sql.ErrNoRows {
@@ -425,121 +562,4 @@ func (s *Store) SetMediaPath(ctx context.Context, chatJID, messageID, path strin
 		`UPDATE messages SET media_path = ? WHERE chat_jid = ? AND id = ?`,
 		path, chatJID, messageID)
 	return err
-}
-
-// FindDirectChat resolves a phone number or name to a one to one chat.
-//
-// A phone number is not a chat id, and a person may be keyed by a LID rather
-// than their number, so this searches contacts as well as chats rather than
-// assuming the caller can construct the JID.
-func (s *Store) FindDirectChat(ctx context.Context, query string) ([]Chat, error) {
-	digits := strings.Map(func(r rune) rune {
-		if r >= '0' && r <= '9' {
-			return r
-		}
-		return -1
-	}, query)
-
-	like := "%" + query + "%"
-	numLike := "%" + digits + "%"
-
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT c.jid,
-		       COALESCE(NULLIF(c.name,''), NULLIF(ct.full_name,''), NULLIF(ct.push_name,''), '') AS display_name,
-		       c.is_group, c.last_message_time
-		FROM chats c
-		LEFT JOIN contacts ct ON ct.jid = c.jid
-		WHERE c.is_group = 0
-		  AND (   (? <> '' AND c.jid LIKE ?)
-		       OR c.name LIKE ? COLLATE NOCASE
-		       OR ct.full_name LIKE ? COLLATE NOCASE
-		       OR ct.push_name LIKE ? COLLATE NOCASE)
-		ORDER BY c.last_message_time DESC
-		LIMIT 20`, digits, numLike, like, like, like)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []Chat
-	for rows.Next() {
-		var c Chat
-		var ts int64
-		if err := rows.Scan(&c.JID, &c.Name, &c.IsGroup, &ts); err != nil {
-			return nil, err
-		}
-		c.LastSeen = time.Unix(ts, 0).UTC()
-		out = append(out, c)
-	}
-	return out, rows.Err()
-}
-
-// MessageContext returns the messages surrounding one message.
-//
-// A search hit on its own is often unreadable: you get the line but not the
-// exchange it belongs to. This is what turns a match into a conversation.
-func (s *Store) MessageContext(ctx context.Context, chatJID, messageID string, before, after int) ([]Message, error) {
-	if before <= 0 {
-		before = 5
-	}
-	if after <= 0 {
-		after = 5
-	}
-
-	var ts int64
-	err := s.db.QueryRowContext(ctx,
-		`SELECT timestamp FROM messages WHERE chat_jid = ? AND id = ?`, chatJID, messageID).Scan(&ts)
-	if err == sql.ErrNoRows {
-		return nil, fmt.Errorf("no message %s in chat %s", messageID, chatJID)
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	// Two windows either side, then merged, so the target sits in the middle
-	// rather than at one end.
-	q := selectMessage + `
-		WHERE m.chat_jid = ? AND m.deleted = 0 AND m.timestamp <= ?
-		ORDER BY m.timestamp DESC LIMIT ?`
-	rows, err := s.db.QueryContext(ctx, q, chatJID, ts, before+1)
-	if err != nil {
-		return nil, err
-	}
-	earlier, err := scanMessages(rows)
-	if err != nil {
-		return nil, err
-	}
-
-	q2 := selectMessage + `
-		WHERE m.chat_jid = ? AND m.deleted = 0 AND m.timestamp > ?
-		ORDER BY m.timestamp ASC LIMIT ?`
-	rows2, err := s.db.QueryContext(ctx, q2, chatJID, ts, after)
-	if err != nil {
-		return nil, err
-	}
-	later, err := scanMessages(rows2)
-	if err != nil {
-		return nil, err
-	}
-
-	// earlier is newest first and later is oldest first; return one run in
-	// reading order.
-	out := make([]Message, 0, len(earlier)+len(later))
-	for i := len(earlier) - 1; i >= 0; i-- {
-		out = append(out, earlier[i])
-	}
-	out = append(out, later...)
-	return out, nil
-}
-
-// LastInteraction returns the most recent message exchanged with a chat.
-func (s *Store) LastInteraction(ctx context.Context, chatJID string) (*Message, error) {
-	msgs, err := s.ListMessages(ctx, MessageFilter{ChatJID: chatJID, Limit: 1})
-	if err != nil {
-		return nil, err
-	}
-	if len(msgs) == 0 {
-		return nil, fmt.Errorf("no messages stored for %s", chatJID)
-	}
-	return &msgs[0], nil
 }

@@ -50,7 +50,7 @@ func TestSearchRanksAndSnippets(t *testing.T) {
 		msg("3", "b@s.whatsapp.net", "pricing pricing pricing is the whole problem", now.Add(2*time.Minute)),
 	)
 
-	got, err := s.Search(ctx, "pricing", "", 10)
+	got, _, err := s.Search(ctx, "pricing", "", 10)
 	if err != nil {
 		t.Fatalf("search: %v", err)
 	}
@@ -71,7 +71,7 @@ func TestSearchFoldsDiacritics(t *testing.T) {
 	s := newTestStore(t)
 	seed(t, s, msg("1", "a@s.whatsapp.net", "dinner with José on friday", time.Now()))
 
-	got, err := s.Search(context.Background(), "jose", "", 10)
+	got, _, err := s.Search(context.Background(), "jose", "", 10)
 	if err != nil {
 		t.Fatalf("search: %v", err)
 	}
@@ -86,7 +86,7 @@ func TestSearchSurvivesFTSSyntaxInput(t *testing.T) {
 	seed(t, s, msg("1", "a@s.whatsapp.net", "the quote was \"fifty\" per seat", time.Now()))
 
 	for _, q := range []string{`"`, `NEAR(`, `*`, `^foo`, `a OR b)`, `""`} {
-		if _, err := s.Search(context.Background(), q, "", 10); err != nil {
+		if _, _, err := s.Search(context.Background(), q, "", 10); err != nil {
 			t.Errorf("query %q should not error, got %v", q, err)
 		}
 	}
@@ -113,10 +113,11 @@ func TestUpsertMessageIsIdempotent(t *testing.T) {
 
 	// A redelivery with empty content must not erase the body.
 	seed(t, s, msg("1", "a@s.whatsapp.net", "", now))
-	got, err := s.ListMessages(ctx, MessageFilter{ChatJID: "a@s.whatsapp.net"})
+	page, err := s.ListMessages(ctx, MessageFilter{ChatJID: "a@s.whatsapp.net"})
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
+	got := page.Messages
 	if len(got) != 1 || got[0].Content != "hello" {
 		t.Errorf("blank redelivery erased content: %+v", got)
 	}
@@ -133,10 +134,11 @@ func TestMessageBeforeChatIsKept(t *testing.T) {
 		t.Fatalf("upsert chat: %v", err)
 	}
 
-	got, err := s.ListMessages(ctx, MessageFilter{ChatJID: "orphan@s.whatsapp.net"})
+	page, err := s.ListMessages(ctx, MessageFilter{ChatJID: "orphan@s.whatsapp.net"})
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
+	got := page.Messages
 	if len(got) != 1 {
 		t.Fatalf("want the orphan message kept, got %d", len(got))
 	}
@@ -154,10 +156,10 @@ func TestFTSStaysInSyncOnUpdate(t *testing.T) {
 	seed(t, s, msg("1", "a@s.whatsapp.net", "original wording", now))
 	seed(t, s, msg("1", "a@s.whatsapp.net", "replacement wording", now))
 
-	if got, _ := s.Search(ctx, "replacement", "", 10); len(got) != 1 {
+	if got, _, _ := s.Search(ctx, "replacement", "", 10); len(got) != 1 {
 		t.Errorf("want the updated text searchable, got %d hits", len(got))
 	}
-	if got, _ := s.Search(ctx, "original", "", 10); len(got) != 0 {
+	if got, _, _ := s.Search(ctx, "original", "", 10); len(got) != 0 {
 		t.Errorf("want the old text gone from the index, got %d hits", len(got))
 	}
 }
@@ -175,7 +177,7 @@ func TestChatNameFallsBackToContact(t *testing.T) {
 		t.Fatalf("contact: %v", err)
 	}
 
-	got, err := s.ListChats(ctx, "", 10, 0)
+	got, _, err := s.ListChats(ctx, "", 10, 0)
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
@@ -196,7 +198,7 @@ func TestGroupNameWinsOverContact(t *testing.T) {
 		t.Fatalf("contact: %v", err)
 	}
 
-	got, _ := s.ListChats(ctx, "", 10, 0)
+	got, _, _ := s.ListChats(ctx, "", 10, 0)
 	if len(got) != 1 || got[0].Name != "Founders" {
 		t.Fatalf("want the group's own name, got %+v", got)
 	}
@@ -211,7 +213,7 @@ func TestSearchChatsByContactName(t *testing.T) {
 	_ = s.UpsertChat(ctx, Chat{JID: "46701234567@s.whatsapp.net", LastSeen: time.Now()})
 	_ = s.UpsertContact(ctx, Contact{JID: "46701234567@s.whatsapp.net", FullName: "Sara Lindqvist"})
 
-	got, err := s.ListChats(ctx, "lindqvist", 10, 0)
+	got, _, err := s.ListChats(ctx, "lindqvist", 10, 0)
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
@@ -230,10 +232,11 @@ func TestMessageChatNameFallsBackToContact(t *testing.T) {
 	_ = s.UpsertContact(ctx, Contact{JID: "46701234567@s.whatsapp.net", PushName: "Sara"})
 	seed(t, s, msg("1", "46701234567@s.whatsapp.net", "hello there", time.Now()))
 
-	got, err := s.ListMessages(ctx, MessageFilter{})
+	page, err := s.ListMessages(ctx, MessageFilter{})
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
+	got := page.Messages
 	if len(got) != 1 || got[0].ChatName != "Sara" {
 		t.Fatalf("want the contact name on the message, got %+v", got)
 	}
@@ -258,7 +261,7 @@ func TestOwnNameNeverOverwritesAChatName(t *testing.T) {
 		t.Fatalf("outbound: %v", err)
 	}
 
-	got, err := s.ListChats(ctx, "", 10, 0)
+	got, _, err := s.ListChats(ctx, "", 10, 0)
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}

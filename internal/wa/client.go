@@ -261,7 +261,12 @@ func (c *Client) handleEvent(evt any) {
 	case *events.Message:
 		c.onMessage(ctx, v)
 	case *events.HistorySync:
-		c.onHistorySync(ctx, v)
+		// One batch can hold thousands of messages, and the 30 second budget
+		// above would cut it off partway and silently lose the rest. History
+		// is sent once, so a lost batch does not come back.
+		hctx, hcancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer hcancel()
+		c.onHistorySync(hctx, v)
 	case *events.PushName:
 		_ = c.st.UpsertContact(ctx, store.Contact{
 			JID:      v.JID.ToNonAD().String(),
@@ -285,62 +290,6 @@ func (c *Client) setSyncing(v bool) {
 	c.mu.Lock()
 	c.syncing = v
 	c.mu.Unlock()
-}
-
-// onMessage persists a live incoming or outgoing message.
-func (c *Client) onMessage(ctx context.Context, evt *events.Message) {
-	chatJID := evt.Info.Chat.ToNonAD().String()
-	if isNotAConversation(chatJID) {
-		return
-	}
-
-	sm := store.StoredMessage{Message: store.Message{
-		ID:        evt.Info.ID,
-		ChatJID:   chatJID,
-		SenderJID: evt.Info.Sender.ToNonAD().String(),
-		Content:   ExtractText(evt.Message),
-		Timestamp: evt.Info.Timestamp,
-		IsFromMe:  evt.Info.IsFromMe,
-		MsgType:   messageType(evt.Message),
-	}}
-	fillMedia(&sm, evt.Message)
-
-	if err := c.st.UpsertMessage(ctx, sm); err != nil {
-		return
-	}
-
-	// Only an INBOUND message may name a chat.
-	//
-	// evt.Info.PushName is the sender's name, which on a message you sent is
-	// your own. Writing it unconditionally renamed every conversation after
-	// your own name the moment you replied, so a thread with one person
-	// silently became a thread apparently with yourself. The bug was invisible
-	// on chats that had a contact record to fall back on and obvious on the
-	// ones that did not.
-	//
-	// An empty name never overwrites a stored one, so leaving it blank here
-	// keeps whatever the chat already had.
-	name := ""
-	if !evt.Info.IsFromMe && !evt.Info.IsGroup {
-		name = evt.Info.PushName
-	}
-	_ = c.st.UpsertChat(ctx, store.Chat{
-		JID:      chatJID,
-		Name:     name,
-		IsGroup:  evt.Info.IsGroup,
-		LastSeen: evt.Info.Timestamp,
-	})
-
-	if c.stt != nil && evt.Message.GetAudioMessage() != nil {
-		go c.transcribeVoiceNote(evt)
-	}
-
-	if evt.Info.PushName != "" && !evt.Info.IsFromMe {
-		_ = c.st.UpsertContact(ctx, store.Contact{
-			JID:      evt.Info.Sender.ToNonAD().String(),
-			PushName: evt.Info.PushName,
-		})
-	}
 }
 
 // ExtractText pulls readable text out of any message shape.
@@ -384,9 +333,6 @@ func ExtractText(msg *waE2E.Message) string {
 	if e := msg.GetEphemeralMessage(); e != nil {
 		return ExtractText(e.GetMessage())
 	}
-	if r := msg.GetReactionMessage(); r != nil {
-		return r.GetText()
-	}
 
 	// A media message with no caption has no text at all, and storing it as an
 	// empty string makes it invisible to a reader: the model sees a message
@@ -418,11 +364,6 @@ func ExtractText(msg *waE2E.Message) string {
 		return "[poll]"
 	case msg.GetPollUpdateMessage() != nil:
 		return "[poll vote]"
-	case msg.GetProtocolMessage() != nil:
-		if msg.GetProtocolMessage().GetType() == waE2E.ProtocolMessage_REVOKE {
-			return "[message deleted]"
-		}
-		return ""
 	case msg.GetGroupInviteMessage() != nil:
 		return "[group invite]"
 	case msg.GetProductMessage() != nil:
@@ -457,11 +398,10 @@ func payloadName(msg *waE2E.Message) string {
 	r := msg.ProtoReflect()
 	var found string
 	r.Range(func(fd protoreflect.FieldDescriptor, _ protoreflect.Value) bool {
-		n := string(fd.Name())
-		if n == "messageContextInfo" || n == "deviceSentMessage" {
+		if bookkeeping[fd.Name()] || fd.Name() == "deviceSentMessage" {
 			return true
 		}
-		found = n
+		found = string(fd.Name())
 		return false
 	})
 	return found
@@ -483,91 +423,34 @@ func messageType(msg *waE2E.Message) string {
 		return "location"
 	case msg.GetContactMessage() != nil:
 		return "contact"
-	case msg.GetReactionMessage() != nil:
-		return "reaction"
 	}
 	return "text"
 }
 
 // fillMedia records what is needed to fetch an attachment later, without
 // downloading it now.
+//
+// whatsmeow fetches by the direct path, query string included: it appends its
+// own parameters with "&". The full URL is kept only when there is no path.
 func fillMedia(sm *store.StoredMessage, msg *waE2E.Message) {
 	switch {
 	case msg.GetImageMessage() != nil:
 		m := msg.GetImageMessage()
-		sm.MediaType, sm.MediaURL, sm.MediaKey = "image", m.GetURL(), m.GetMediaKey()
+		sm.MediaType, sm.MediaURL, sm.MediaKey = "image", firstNonEmpty(m.GetDirectPath(), m.GetURL()), m.GetMediaKey()
 		sm.FileSHA256, sm.FileEncSHA, sm.FileLength = m.GetFileSHA256(), m.GetFileEncSHA256(), m.GetFileLength()
 	case msg.GetVideoMessage() != nil:
 		m := msg.GetVideoMessage()
-		sm.MediaType, sm.MediaURL, sm.MediaKey = "video", m.GetURL(), m.GetMediaKey()
+		sm.MediaType, sm.MediaURL, sm.MediaKey = "video", firstNonEmpty(m.GetDirectPath(), m.GetURL()), m.GetMediaKey()
 		sm.FileSHA256, sm.FileEncSHA, sm.FileLength = m.GetFileSHA256(), m.GetFileEncSHA256(), m.GetFileLength()
 	case msg.GetAudioMessage() != nil:
 		m := msg.GetAudioMessage()
-		sm.MediaType, sm.MediaURL, sm.MediaKey = "audio", m.GetURL(), m.GetMediaKey()
+		sm.MediaType, sm.MediaURL, sm.MediaKey = "audio", firstNonEmpty(m.GetDirectPath(), m.GetURL()), m.GetMediaKey()
 		sm.FileSHA256, sm.FileEncSHA, sm.FileLength = m.GetFileSHA256(), m.GetFileEncSHA256(), m.GetFileLength()
 	case msg.GetDocumentMessage() != nil:
 		m := msg.GetDocumentMessage()
-		sm.MediaType, sm.MediaURL, sm.MediaKey = "document", m.GetURL(), m.GetMediaKey()
+		sm.MediaType, sm.MediaURL, sm.MediaKey = "document", firstNonEmpty(m.GetDirectPath(), m.GetURL()), m.GetMediaKey()
 		sm.FileSHA256, sm.FileEncSHA, sm.FileLength = m.GetFileSHA256(), m.GetFileEncSHA256(), m.GetFileLength()
 		sm.Filename = m.GetFileName()
-	}
-}
-
-// onHistorySync persists a batch of backfilled conversations.
-//
-// Chats are written before their messages. The order is not guaranteed by
-// WhatsApp, and the store deliberately does not enforce the reference, so a
-// message that still arrives first is kept rather than dropped.
-func (c *Client) onHistorySync(ctx context.Context, evt *events.HistorySync) {
-	c.setSyncing(true)
-	defer c.setSyncing(false)
-
-	for _, conv := range evt.Data.GetConversations() {
-		chatJID, err := types.ParseJID(conv.GetID())
-		if err != nil {
-			continue
-		}
-		jid := chatJID.ToNonAD().String()
-		if isNotAConversation(jid) {
-			continue
-		}
-
-		var newest time.Time
-		for _, hm := range conv.GetMessages() {
-			wm := hm.GetMessage()
-			if wm == nil {
-				continue
-			}
-			info := wm.GetKey()
-			ts := time.Unix(int64(wm.GetMessageTimestamp()), 0)
-			if ts.After(newest) {
-				newest = ts
-			}
-
-			sender := info.GetParticipant()
-			if sender == "" && !info.GetFromMe() {
-				sender = jid
-			}
-
-			sm := store.StoredMessage{Message: store.Message{
-				ID:        info.GetID(),
-				ChatJID:   jid,
-				SenderJID: sender,
-				Content:   ExtractText(wm.GetMessage()),
-				Timestamp: ts,
-				IsFromMe:  info.GetFromMe(),
-				MsgType:   messageType(wm.GetMessage()),
-			}}
-			fillMedia(&sm, wm.GetMessage())
-			_ = c.st.UpsertMessage(ctx, sm)
-		}
-
-		_ = c.st.UpsertChat(ctx, store.Chat{
-			JID:      jid,
-			Name:     conv.GetName(),
-			IsGroup:  strings.HasSuffix(jid, "@g.us"),
-			LastSeen: newest,
-		})
 	}
 }
 
@@ -580,14 +463,13 @@ func (c *Client) onHistorySync(ctx context.Context, evt *events.HistorySync) {
 // Failure is deliberately quiet. A voice note that cannot be transcribed is
 // still stored and still readable; only the search text is missing, and an
 // error here must not lose the message.
-func (c *Client) transcribeVoiceNote(evt *events.Message) {
+func (c *Client) transcribeVoiceNote(info types.MessageInfo, audio *waE2E.AudioMessage) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 
-	audio := evt.Message.GetAudioMessage()
 	data, err := c.wm.Download(ctx, audio)
 	if err != nil {
-		fmt.Fprintf(c.out, "transcription: could not fetch voice note %s: %v\n", evt.Info.ID, err)
+		fmt.Fprintf(c.out, "transcription: could not fetch voice note %s: %v\n", info.ID, err)
 		return
 	}
 
@@ -595,7 +477,7 @@ func (c *Client) transcribeVoiceNote(evt *events.Message) {
 	// whisper decodes it with ffmpeg.
 	text, err := c.stt.Transcribe(ctx, data, "voice-note.ogg")
 	if err != nil {
-		fmt.Fprintf(c.out, "transcription failed for %s: %v\n", evt.Info.ID, err)
+		fmt.Fprintf(c.out, "transcription failed for %s: %v\n", info.ID, err)
 		return
 	}
 	if strings.TrimSpace(text) == "" {
@@ -606,9 +488,9 @@ func (c *Client) transcribeVoiceNote(evt *events.Message) {
 	// with no further work.
 	_ = c.st.UpsertMessage(ctx, store.StoredMessage{
 		Message: store.Message{
-			ID:        evt.Info.ID,
-			ChatJID:   evt.Info.Chat.ToNonAD().String(),
-			Timestamp: evt.Info.Timestamp,
+			ID:        info.ID,
+			ChatJID:   info.Chat.ToNonAD().String(),
+			Timestamp: info.Timestamp,
 		},
 		Transcript: text,
 	})
