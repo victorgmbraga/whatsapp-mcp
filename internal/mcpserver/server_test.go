@@ -281,3 +281,95 @@ func TestDownloadMediaRefusesOversizedFiles(t *testing.T) {
 		t.Fatal("a file over the inline limit should be an error, not a huge response")
 	}
 }
+
+func decode[T any](t *testing.T, res *mcp.CallToolResult) T {
+	t.Helper()
+	var out T
+	if res.IsError {
+		t.Fatalf("tool returned an error: %+v", res.Content)
+	}
+	raw, _ := json.Marshal(res.StructuredContent)
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	return out
+}
+
+// A model reads a page that merely stops as the whole conversation. Paging has
+// to be explicit in the fields and in words, and the cursor has to walk every
+// message exactly once.
+func TestListMessagesPagesExplicitly(t *testing.T) {
+	cs, st := session(t)
+	ctx := context.Background()
+	base := time.Unix(1_700_000_000, 0)
+	for i := range 5 {
+		err := st.UpsertMessage(ctx, store.StoredMessage{Message: store.Message{
+			ID: fmt.Sprintf("m%d", i), ChatJID: "a@s.whatsapp.net", Content: "hi",
+			Timestamp: base.Add(time.Duration(i) * time.Minute), MsgType: "text",
+		}})
+		if err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}
+
+	args := map[string]any{"chat_jid": "a@s.whatsapp.net", "limit": 2}
+	first := decode[listMessagesOut](t, call(t, cs, "list_messages", args))
+	if !first.HasMore || first.NextCursor == "" || first.Count != 2 {
+		t.Fatalf("want a first page of 2 with more to come, got %+v", first)
+	}
+	if !strings.Contains(first.Note, "next_cursor") {
+		t.Errorf("the note must say in words that this is one page, got %q", first.Note)
+	}
+	if first.Covered == nil || !first.Covered.Newest.Equal(base.Add(4*time.Minute)) || !first.Covered.Oldest.Equal(base.Add(3*time.Minute)) {
+		t.Errorf("want the span the page covers, got %+v", first.Covered)
+	}
+	if !first.ReactionsExcluded {
+		t.Error("want reactions_excluded, so missing reactions do not read as none")
+	}
+
+	seen := len(first.Messages)
+	cursor := first.NextCursor
+	for cursor != "" {
+		args["cursor"] = cursor
+		page := decode[listMessagesOut](t, call(t, cs, "list_messages", args))
+		seen += len(page.Messages)
+		cursor = page.NextCursor
+		if !page.HasMore && strings.Contains(page.Note, "next_cursor") {
+			t.Error("the last page must not ask for another call")
+		}
+	}
+	if seen != 5 {
+		t.Errorf("want 5 messages across the pages, got %d", seen)
+	}
+
+	args["cursor"] = "made-up"
+	if res := call(t, cs, "list_messages", args); !res.IsError {
+		t.Error("a cursor this server did not issue must be refused")
+	}
+}
+
+func TestSearchAndChatsSayThereIsMore(t *testing.T) {
+	cs, st := session(t)
+	ctx := context.Background()
+	for i, chat := range []string{"a@s.whatsapp.net", "b@s.whatsapp.net", "c@s.whatsapp.net"} {
+		at := time.Unix(int64(1_700_000_000+i), 0)
+		_ = st.UpsertMessage(ctx, store.StoredMessage{Message: store.Message{
+			ID: "1", ChatJID: chat, Content: "invoice overdue", Timestamp: at, MsgType: "text",
+		}})
+		_ = st.UpsertChat(ctx, store.Chat{JID: chat, LastSeen: at})
+	}
+
+	hits := decode[messagesOut](t, call(t, cs, "search_messages", map[string]any{"query": "invoice", "limit": 2}))
+	if !hits.HasMore || !strings.Contains(hits.Note, "More messages match") {
+		t.Errorf("want has_more and a note saying so, got %+v", hits)
+	}
+
+	chats := decode[chatsOut](t, call(t, cs, "list_chats", map[string]any{"limit": 2}))
+	if !chats.HasMore || chats.NextOffset != 2 {
+		t.Fatalf("want more chats from offset 2, got %+v", chats)
+	}
+	rest := decode[chatsOut](t, call(t, cs, "list_chats", map[string]any{"limit": 2, "offset": chats.NextOffset}))
+	if rest.HasMore || rest.Count != 1 {
+		t.Errorf("want the last chat and no more, got %+v", rest)
+	}
+}

@@ -63,6 +63,9 @@ CREATE TABLE IF NOT EXISTS messages (
 	media_path      TEXT    NOT NULL DEFAULT '',
 	transcript      TEXT    NOT NULL DEFAULT '',
 	deleted         INTEGER NOT NULL DEFAULT 0,
+	-- When the text was last corrected, in unix milliseconds. 0 if never.
+	-- Databases from before this column get it in migrate.
+	edited_at       INTEGER NOT NULL DEFAULT 0,
 
 	PRIMARY KEY (chat_jid, id)
 );
@@ -71,6 +74,19 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_chat_time ON messages(chat_jid, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_time      ON messages(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_sender    ON messages(sender_jid, timestamp DESC);
+
+-- One row per person per message reacted to. An empty emoji is a reaction
+-- taken back, kept so an older one redelivered by history sync cannot return.
+CREATE TABLE IF NOT EXISTS reactions (
+	chat_jid   TEXT    NOT NULL,
+	target_id  TEXT    NOT NULL,
+	sender_jid TEXT    NOT NULL,
+	is_from_me INTEGER NOT NULL DEFAULT 0,
+	emoji      TEXT    NOT NULL,
+	sent_at_ms INTEGER NOT NULL,
+
+	PRIMARY KEY (chat_jid, target_id, sender_jid)
+);
 
 -- External-content FTS5 index over message bodies and voice transcripts.
 -- remove_diacritics 2 makes "Jose" match "José".

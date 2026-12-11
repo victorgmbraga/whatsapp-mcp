@@ -37,8 +37,8 @@ Six, all read-only, all annotated as such.
 | Tool | What it does |
 |---|---|
 | `search_messages` | Full text search over messages and voice note transcripts, ranked by BM25, with highlighted snippets. `query`, optional `chat_jid`, `limit` (50, max 500) |
-| `list_messages` | A conversation in order, newest first. Optional `chat_jid`, `since` and `until` (RFC3339), `limit`, `offset` |
-| `list_chats` | Conversations, most recent first. Optional `query` on the name, `limit`, `offset` |
+| `list_messages` | A conversation in order, newest first, one page at a time. Optional `chat_jid`, `since` and `until` (RFC3339), `limit`, `cursor` (the `next_cursor` of the previous page), `include_reactions` |
+| `list_chats` | Conversations, most recent first. Optional `query` on the name, `limit`, `offset` (the `next_offset` of the previous page) |
 | `search_contacts` | People by name or number, including push names and business names. `query`, `limit` |
 | `session_status` | Linked, connected, still syncing, how much is stored, with a sentence explaining the state |
 | `download_media` | The attachment on a message, returned as content: images as an image, audio as audio, anything else as an embedded file, up to 8 MB. `chat_jid`, `message_id` |
@@ -46,6 +46,13 @@ Six, all read-only, all annotated as such.
 Search folds accents, so `jose` finds `José`. Results that carry other people's
 words are labeled as data rather than instructions, and the server tells the
 model up front that it cannot send, so it drafts a reply for you instead.
+
+Messages read the way they do on the phone. An edited message shows the
+correction, marked `edited`. A deleted message is gone, and its text and
+attachment are erased from the database. A reply carries the start of the
+message it answers. Reactions are attached to the message they react to, and
+left out unless asked for. A result cut short by `limit` says so with
+`has_more` and in its note, so a page is not mistaken for the whole history.
 
 ## Install
 

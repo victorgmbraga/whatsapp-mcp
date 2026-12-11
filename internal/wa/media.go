@@ -3,6 +3,7 @@ package wa
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -102,16 +103,22 @@ func (c *Client) DownloadMedia(ctx context.Context, chatJID, messageID string) (
 	return att, nil
 }
 
-// directPath strips the CDN host off a stored media URL, because whatsmeow
-// wants the path portion rather than the full URL.
-func directPath(url string) string {
-	if i := strings.Index(url, ".net/"); i != -1 {
-		if q := strings.Index(url[i+4:], "?"); q != -1 {
-			return url[i+4 : i+4+q]
-		}
-		return url[i+4:]
+// directPath gives whatsmeow the part of a media address it downloads from.
+//
+// Messages are now stored with WhatsApp's direct path, which passes through.
+// Older rows hold the full URL, and for those the host is dropped but the
+// query string kept: whatsmeow appends its own parameters to it with "&", so
+// it expects the path exactly as WhatsApp issued it. This used to cut the
+// query off too.
+func directPath(stored string) string {
+	if strings.HasPrefix(stored, "/") {
+		return stored
 	}
-	return url
+	u, err := url.Parse(stored)
+	if err != nil || u.Path == "" {
+		return stored
+	}
+	return u.RequestURI()
 }
 
 func extensionFor(mediaType string) string {

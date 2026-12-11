@@ -53,6 +53,14 @@ fails if any whatsmeow write call appears in the source, and
 `internal/mcpserver/server_test.go` fails if a tool outside the six known reads
 is registered. Do not loosen either to make a change pass.
 
+**History arrives once.** WhatsApp sends past conversations to a device only
+while it is being linked, and never again. A message the ingest path records
+wrongly stays wrong until the device is unlinked and linked again. So changes
+to `internal/wa/ingest.go` get a test with the shape whatsmeow really
+delivers, for live messages and for history alike; both go through `record`.
+Edits, deletions and reactions name an earlier message and are applied to it,
+never stored as messages of their own.
+
 **Releases come only from this repository.** Pushing a `v*` tag runs
 `.github/workflows/release.yml`, which tests, builds every target and publishes
 the archives with checksums. Do not point any install path, script or doc at
