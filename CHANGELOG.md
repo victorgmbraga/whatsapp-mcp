@@ -2,11 +2,17 @@
 
 | Component | Version | Last Updated |
 |-----------|---------|--------------|
-| whatsapp-mcp | 1.6.0 | 2026-12-14 |
+| whatsapp-mcp | 1.7.0 | 2026-12-14 |
 
 ---
 
 ## Unreleased
+
+---
+
+## 1.7.0
+
+Released 2026-12-14.
 
 ### Search, tools, and voice notes
 
