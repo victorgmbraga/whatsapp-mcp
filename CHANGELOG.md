@@ -8,6 +8,52 @@
 
 ## Unreleased
 
+### Search, tools, and voice notes
+
+- Exposed stored voice note `transcript` values on messages returned by
+  `list_messages` and `search_messages`, and updated `search_messages` and
+  `list_messages` with `sender_jid` and `media_type` (`image`, `video`,
+  `audio`, `document`) filters.
+- Updated `search_messages` to index attachment filenames, support trailing `*`
+  prefix matching (`word*`), allow sorting by `recent` instead of `relevance`,
+  and paginate with `offset` / `next_offset`.
+- Added accent-folded `list_chats` and `search_contacts` matching, merged
+  verified PN/LID contact pairs with `linked_jid`, `has_more`, and
+  untrusted-content notes, and made `list_chats(picture: true)` return both
+  JSON text and image content blocks.
+- Restricted automatic voice note transcription to push-to-talk (PTT) voice
+  messages up to 25 MiB (skipping generic audio files) and moved transcription
+  to a bounded background queue with automatic retries on transient errors and
+  clean shutdown draining.
+
+### Ingestion, concurrency, and media cache
+
+- Ingested video notes (`PtvMessage`), locations and live locations, contact
+  vCards, group invites, encrypted reactions (`EncReactionMessage`), and
+  group/business name events, plus `InlineContacts` and `Pushnames` during
+  history sync.
+- Batched history sync writes in transactions, preserved quoted-message fallback
+  previews (`quoted_text`), reconciled out-of-order deletions and poll votes
+  across verified PN/LID addresses, and resolved cross-address display names
+  respecting allowlist scoping.
+- Split SQLite reads onto a dedicated read-only pool so tool calls do not stall
+  behind history sync writes.
+- Added `--media-cache-max` (`WHATSAPP_MEDIA_CACHE_MAX`, default `10GiB`, `0` to
+  disable eviction) with LRU eviction of cached attachments, startup cleanup of
+  interrupted `.download-*` files, MIME sniffing for large-file URLs, and
+  untrusted-data warnings inside inline `download_media` text blocks.
+
+### Reliability, security, and deployment
+
+- Reported `sync_progress`, `logged_out`, and terminal disconnect reasons
+  (`stream_replaced`, `temporary_ban`, `client_outdated`) in `session_status`
+  without claiming automatic reconnection on terminal states.
+- Hardened the streamable HTTP transport (`SessionTimeout` of 1 hour,
+  `PropagateRequestCancellation`, 4 MiB request cap) and added AST-based
+  read-only verification over all whatsmeow calls.
+- Updated `deploy/install.sh` to validate flags and persist options in
+  `/etc/whatsapp-mcp/install.conf` across updates.
+
 ---
 
 ## 1.5.0

@@ -36,11 +36,11 @@ Six, all read-only, all annotated as such.
 
 | Tool | What it does |
 |---|---|
-| `search_messages` | Full text search over messages and voice note transcripts, ranked by BM25, with highlighted snippets. `query` or `reaction`, optional `chat_jid`, `since`, `until`, `from_me`, `include_reactions`, `limit` (50, max 500) |
-| `list_messages` | A conversation in order, newest first, one page at a time. Optional `chat_jid`, `since` and `until` (RFC3339), `limit`, `cursor` (the `next_cursor` of the previous page), `include_reactions`, `after` for new arrivals |
+| `search_messages` | Full text search over message text, voice note transcripts and attachment filenames (with trailing `*` prefix matching), ranked by `relevance` or `recent`, with highlighted snippets. `query`, `reaction`, `sender_jid` or `media_type` (`image`, `video`, `audio`, `document`), optional `chat_jid`, `since`, `until`, `from_me`, `include_reactions`, `sort`, `limit` (50, max 500), `offset` (`next_offset`) |
+| `list_messages` | A conversation in order, newest first, one page at a time. Optional `chat_jid`, `sender_jid`, `media_type`, `since` and `until` (RFC3339), `limit`, `cursor` (the `next_cursor` of the previous page), `include_reactions`, `after` for new arrivals; transcribed voice notes carry `transcript` |
 | `list_chats` | Conversations, most recent first. Optional `query` on the name, `limit`, `offset` (the `next_offset` of the previous page). For a single `chat_jid`, optional `group_info` and `picture` |
-| `search_contacts` | People by name or number, including push names and business names. `query`, `limit` |
-| `session_status` | Linked, connected, still syncing, how much is stored, with a sentence explaining the state |
+| `search_contacts` | People by name or number, including push names and business names, folding accents and merging linked addresses. `query`, `limit` (50, max 500); returns `has_more` and `note` |
+| `session_status` | Linked, connected, still syncing (with progress), disconnect or logout reason, and how much is stored, with a sentence explaining the state |
 | `download_media` | The attachment on a message, returned as content: images as an image, audio as audio, anything else as an embedded file, up to 8 MiB. Larger files get a temporary local URL. `chat_jid`, `message_id` |
 
 Search folds accents, so `jose` finds `José`. Results that carry other people's
@@ -71,15 +71,21 @@ No messages are moved or rewritten.
 `list_messages` reports `total_matching` and `total_pages` for the visible
 messages in the requested range at the time of each call. Follow `next_cursor`
 for older pages. To catch up later, save `checkpoint` from the first page
-without date bounds. Pass it as `after` with the same chat selection and
-no dates or cursor. Save each returned checkpoint and repeat while
-`has_more` is true. This returns newly stored messages in arrival order,
-including late history. Edits and reactions to stored messages update
-those messages in place. Start again if a chat's linked address or the global allowlist changes.
+without date, `sender_jid` or `media_type` bounds. Pass it as `after` with the
+same chat selection and no dates, cursor, `sender_jid` or `media_type`. Save
+each returned checkpoint and repeat while `has_more` is true. This returns newly
+stored messages in arrival order, including late history. Edits and reactions to
+stored messages update those messages in place. Start again if a chat's linked
+address or the global allowlist changes.
 
-Search accepts inclusive RFC3339 dates and `from_me` (true for sent, false
-for received). Use `reaction` for an exact emoji, alone or alongside words.
-The date and sender filters apply to the message that received the reaction.
+Search accepts inclusive RFC3339 dates, `from_me` (true for sent, false for
+received), `sender_jid` and `media_type` (`image`, `video`, `audio`, `document`).
+Use `reaction` for an exact emoji, alone or alongside other filters. Searches
+match message text, voice note `transcript` values and attachment filenames,
+supporting trailing `*` prefix matching (`word*`). Pass `sort: "recent"` for
+newest first instead of BM25 relevance, and page with `offset` set to
+`next_offset` while `has_more` is true. Date and sender filters apply to the
+message itself.
 
 Checks for missing history apply to the selected chats across all dates.
 `history_import` is `partial` when WhatsApp reports more on the phone,
@@ -133,6 +139,7 @@ sudo bash install.sh --client-user hermes
 | `--transcribe` | `off` | `local` or `groq`, see [Voice notes](#voice-notes) |
 | `--lang` | auto | Transcription language hint, such as `pt` |
 | `--model` | `small` for local | Transcription model. For groq the default is `whisper-large-v3-turbo` |
+| `--media-cache-max` | `10GiB` | Maximum downloaded media kept on disk (`0` disables eviction). Also reads `WHATSAPP_MEDIA_CACHE_MAX` |
 | `--version` | `latest` | A release tag such as `v1.1.0` |
 | `--binary` | | Install this file instead of downloading |
 
@@ -187,8 +194,9 @@ Then ask Hermes to call `session_status`.
 
 ## Voice notes
 
-Off by default. With transcription on, voice notes become text in the history
-and are found by `search_messages`.
+Off by default. With transcription on, push-to-talk (PTT) voice notes up to
+25 MiB become text in the history, appear in `transcript`, and are found by
+`search_messages`. Non-PTT audio files are skipped.
 
 | Provider | What it needs | Audio leaves the server |
 |---|---|---|
@@ -217,14 +225,16 @@ sudo bash install.sh --transcribe groq --lang pt
 ```
 
 Leave `--lang` off for a mixed-language inbox; detection handles it.
-Transcription runs in the background and a failure is quiet: the voice note
-is still stored, it just has no text.
+Transcription runs in a bounded background queue with automatic retries on
+transient errors; a permanent failure is quiet: the voice note is still stored,
+it just has no text.
 
 ## Update
 
-Run the install script again, with the same options. It downloads and verifies
-the new release, replaces the binary and restarts the service. The token, the
-environment file and the data are kept.
+Run the install script again. `deploy/install.sh` saves your install options in
+`/etc/whatsapp-mcp/install.conf` and reuses them on updates unless you pass new
+flags to change them. It downloads and verifies the new release, replaces the
+binary and restarts the service, keeping the token, environment file and data.
 
 ## Data
 
@@ -232,9 +242,10 @@ environment file and the data are kept.
 |---|---|
 | `/var/lib/whatsapp-mcp/session.db` | Companion device keys. **These are credentials** for the WhatsApp account |
 | `/var/lib/whatsapp-mcp/messages.db` | The history and its search index |
-| `/var/lib/whatsapp-mcp/media/` | Attachments fetched by `download_media` |
+| `/var/lib/whatsapp-mcp/media/` | Attachments fetched by `download_media`, LRU-evicted above `--media-cache-max` (`10GiB` by default; `0` disables eviction) |
 | `/etc/whatsapp-mcp/token` | The bearer token, root and `hermes` |
 | `/etc/whatsapp-mcp/env` | API keys, root only |
+| `/etc/whatsapp-mcp/install.conf` | Saved install options reused on updates, root only |
 
 Nothing is uploaded by this software except voice note audio when `groq` is
 on. Messages reach a model only when the agent calls a tool, and only the
