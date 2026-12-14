@@ -8,6 +8,13 @@
 
 ## Unreleased
 
+- Updated dependencies: the MCP Go SDK to 1.9.1, the SQLite driver to
+  1.64.0 and `golang.org/x/*`. This fixes GO-2026-7051 in `golang.org/x/net`,
+  an excessive-CPU bug reachable when fetching profile pictures. whatsmeow
+  is already the latest revision.
+- Long tool calls now receive periodic SSE keep-alives, so proxies do not
+  drop idle response streams.
+
 ---
 
 ## 1.3.0
