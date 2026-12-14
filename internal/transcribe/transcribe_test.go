@@ -9,9 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestOffByDefault(t *testing.T) {
@@ -414,6 +417,113 @@ exit 0
 		}
 		if !strings.Contains(err.Error(), "produced no transcript") {
 			t.Errorf("unexpected error message: %q", err)
+		}
+	})
+
+	t.Run("context cancel kills subprocess group", func(t *testing.T) {
+		pidFile := filepath.Join(t.TempDir(), "child.pid")
+		scriptPath := writeFakeWhisperScript(t, fmt.Sprintf(`
+sleep 30 &
+child=$!
+echo "$child" > %q
+wait "$child"
+`, pidFile))
+
+		tr, err := New(Config{Provider: "local", Binary: scriptPath})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, err := tr.Transcribe(ctx, []byte("audio"), "voice.ogg")
+			done <- err
+		}()
+
+		var childPID int
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if raw, err := os.ReadFile(pidFile); err == nil {
+				if p, perr := strconv.Atoi(strings.TrimSpace(string(raw))); perr == nil && p > 0 {
+					childPID = p
+					break
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if childPID == 0 {
+			cancel()
+			t.Fatal("timed out waiting for child process to start")
+		}
+
+		cancel()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("expected error after cancel")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("Transcribe did not return promptly after cancel")
+		}
+
+		// Verify child process was terminated along with its parent group.
+		dead := false
+		checkDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(checkDeadline) {
+			if err := syscall.Kill(childPID, 0); errors.Is(err, syscall.ESRCH) {
+				dead = true
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if !dead {
+			_ = syscall.Kill(childPID, syscall.SIGKILL)
+			t.Fatalf("child process %d survived context cancellation", childPID)
+		}
+	})
+}
+
+func TestTruncatedBodyReadIsRetryableAndUTF8ErrorTruncation(t *testing.T) {
+	t.Run("truncated response body is retryable", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"text":"par`))
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+				}
+			}
+		}))
+		defer srv.Close()
+
+		tr := &openAICompatible{label: "groq", endpoint: srv.URL, apiKey: "k", model: "m"}
+		_, err := tr.Transcribe(context.Background(), []byte("a"), "a.ogg")
+		if err == nil {
+			t.Fatal("expected read error on truncated body")
+		}
+		if _, ok := IsRetryable(err); !ok {
+			t.Errorf("expected truncated body error to be retryable, got %v", err)
+		}
+	})
+
+	t.Run("error message truncation preserves valid UTF-8", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(strings.Repeat("é", 400)))
+		}))
+		defer srv.Close()
+
+		tr := &openAICompatible{label: "groq", endpoint: srv.URL, apiKey: "k", model: "m"}
+		_, err := tr.Transcribe(context.Background(), []byte("a"), "a.ogg")
+		if err == nil {
+			t.Fatal("expected 400 error")
+		}
+		if !utf8.ValidString(err.Error()) {
+			t.Errorf("truncated error is not valid UTF-8: %q", err.Error())
+		}
+		if !strings.HasSuffix(err.Error(), "...") {
+			t.Errorf("expected ellipsis suffix, got %q", err.Error())
 		}
 	})
 }
