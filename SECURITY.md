@@ -56,7 +56,11 @@ shell. This matters because `session.db` is a live credential: anyone holding
 it can act as the account, including sending, which would undo read-only.
 
 For the same reason `download_media` returns the file's contents rather than
-its path. The path would be useless to the agent, and it is not shown.
+its path. For large files the service issues a ten-minute encrypted ticket
+for a message. The loopback download route requires the same bearer header
+and checks the chat permissions, deletion and view-once status again.
+The optional `WHATSAPP_ALLOWED_CHATS` list limits what the agent reads.
+An allowed group still exposes its participants and their names.
 
 ## The network
 

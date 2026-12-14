@@ -20,7 +20,8 @@ import (
 
 // Store owns the message database.
 type Store struct {
-	db *sql.DB
+	db      *sql.DB
+	allowed []string
 }
 
 // Message is a single row joined with the names we can resolve for it.
@@ -69,16 +70,18 @@ type Message struct {
 	Snippet string `json:"snippet,omitempty"`
 
 	// The stored forms of Mentions and Poll, read by decorate.
+	arrival     int64
 	mentionJIDs string
 	pollOptions string
 }
 
 // Chat is a conversation, direct or group.
 type Chat struct {
-	JID      string    `json:"jid"`
-	Name     string    `json:"name"`
-	IsGroup  bool      `json:"is_group"`
-	LastSeen time.Time `json:"last_message_time"`
+	LinkedJID string    `json:"linked_jid,omitempty"`
+	JID       string    `json:"jid"`
+	Name      string    `json:"name"`
+	IsGroup   bool      `json:"is_group"`
+	LastSeen  time.Time `json:"last_message_time"`
 }
 
 // Contact is a person, resolved from push names and the address book.
@@ -141,6 +144,7 @@ func migrate(db *sql.DB) error {
 
 	for _, col := range []struct{ name, def string }{
 		{"edited_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"pending_edit", "INTEGER NOT NULL DEFAULT 0"},
 		{"mentions", "TEXT NOT NULL DEFAULT ''"},
 		{"view_once", "INTEGER NOT NULL DEFAULT 0"},
 		{"poll_options", "TEXT NOT NULL DEFAULT ''"},
@@ -152,7 +156,8 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 	}
-	return nil
+	_, err = db.Exec(reconcileSchema)
+	return err
 }
 
 // Close releases the database.
@@ -245,6 +250,7 @@ func (s *Store) UpsertMessage(ctx context.Context, m StoredMessage) error {
 			view_once, poll_options
 		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(chat_jid, id) DO UPDATE SET
+			pending_edit = 0,
 			content = CASE
 				WHEN messages.deleted = 1 OR messages.edited_at > 0 THEN messages.content
 				WHEN excluded.content <> '' THEN excluded.content
@@ -289,7 +295,7 @@ const messageColumns = `
 		WHEN q.deleted = 1 THEN '[deleted]'
 		WHEN length(q.content) > 200 THEN substr(q.content, 1, 200) || '…'
 		ELSE q.content END, ''),
-	m.view_once = 1, m.mentions, m.poll_options`
+	m.view_once = 1, m.mentions, m.poll_options, m.rowid`
 
 const messageJoins = `
 	LEFT JOIN chats    c  ON c.jid  = m.chat_jid
@@ -314,7 +320,7 @@ func scanMessages(rows *sql.Rows, withSnippet bool) ([]Message, error) {
 		dest := []any{&m.ID, &m.ChatJID, &m.ChatName, &m.SenderJID,
 			&m.SenderName, &m.Content, &ts, &m.IsFromMe, &m.MsgType,
 			&m.MediaType, &m.Filename, &m.Edited, &m.QuotedID, &m.QuotedText,
-			&m.ViewOnce, &m.mentionJIDs, &m.pollOptions}
+			&m.ViewOnce, &m.mentionJIDs, &m.pollOptions, &m.arrival}
 		if withSnippet {
 			dest = append(dest, &m.Snippet)
 		}
@@ -327,208 +333,11 @@ func scanMessages(rows *sql.Rows, withSnippet bool) ([]Message, error) {
 	return out, rows.Err()
 }
 
-// MessageFilter narrows ListMessages.
-type MessageFilter struct {
-	ChatJID string
-	Since   *time.Time
-	Until   *time.Time
-	Limit   int
-	// After continues a listing from the last message of the previous page.
-	After *Cursor
-	// IncludeReactions attaches each message's reactions.
-	IncludeReactions bool
-}
-
-// MessagePage is one page of a listing. It says whether there is more,
-// because a page that merely stops reads as the whole conversation.
-type MessagePage struct {
-	Messages []Message
-	HasMore  bool
-	// Next is where the following page starts. Set only when HasMore is.
-	Next *Cursor
-}
-
-// ListMessages returns messages newest first, one page at a time.
-//
-// Pages are keyed on the last message returned, not on an offset. Messages
-// keep arriving while a caller pages, and with an offset every new one pushes
-// the rest along, so a page repeats the end of the previous one or skips a
-// message. The chat and id break ties between messages sent in the same
-// second, which would otherwise land on two pages or on neither.
-//
-// One row more than asked for is fetched to tell whether there is more. That
-// costs an empty call at worst, where a guess could send a caller paging
-// forever or stop it early.
-func (s *Store) ListMessages(ctx context.Context, f MessageFilter) (MessagePage, error) {
-	where := []string{visible}
-	var args []any
-
-	if f.ChatJID != "" {
-		where = append(where, "m.chat_jid = ?")
-		args = append(args, f.ChatJID)
-	}
-	if f.Since != nil {
-		where = append(where, "m.timestamp >= ?")
-		args = append(args, f.Since.Unix())
-	}
-	if f.Until != nil {
-		where = append(where, "m.timestamp <= ?")
-		args = append(args, f.Until.Unix())
-	}
-	if a := f.After; a != nil {
-		// (timestamp, chat_jid, id) < cursor, written out so the timestamp
-		// bound can use the index.
-		where = append(where, `m.timestamp <= ? AND (m.timestamp < ? OR m.chat_jid < ? OR (m.chat_jid = ? AND m.id < ?))`)
-		args = append(args, a.Timestamp, a.Timestamp, a.ChatJID, a.ChatJID, a.ID)
-	}
-
-	limit := clampLimit(f.Limit)
-	q := "SELECT " + messageColumns + " FROM messages m" + messageJoins +
-		" WHERE " + strings.Join(where, " AND ") +
-		" ORDER BY m.timestamp DESC, m.chat_jid DESC, m.id DESC LIMIT ?"
-	args = append(args, limit+1)
-
-	rows, err := s.db.QueryContext(ctx, q, args...)
-	if err != nil {
-		return MessagePage{}, err
-	}
-	msgs, err := scanMessages(rows, false)
-	if err != nil {
-		return MessagePage{}, err
-	}
-
-	page := MessagePage{Messages: msgs}
-	if len(msgs) > limit {
-		page.Messages = msgs[:limit]
-		page.HasMore = true
-		last := page.Messages[limit-1]
-		page.Next = &Cursor{Timestamp: last.Timestamp.Unix(), ChatJID: last.ChatJID, ID: last.ID}
-	}
-	if err := s.decorate(ctx, page.Messages); err != nil {
-		return MessagePage{}, err
-	}
-	if f.IncludeReactions {
-		if err := s.attachReactions(ctx, page.Messages); err != nil {
-			return MessagePage{}, err
-		}
-	}
-	return page, nil
-}
-
-// Search runs a full-text query across message bodies and voice transcripts,
-// ranked by bm25 rather than returned in arbitrary order. It reports whether
-// more matches exist than were returned.
-//
-// bm25 returns lower values for better matches, so ascending order puts the
-// best match first.
-func (s *Store) Search(ctx context.Context, query, chatJID string, limit int) ([]Message, bool, error) {
-	match := ftsQuery(query)
-	if match == "" {
-		return nil, false, nil
-	}
-
-	q := "SELECT " + messageColumns + `, snippet(messages_fts, 0, '[', ']', '...', 16)
-		FROM messages_fts
-		JOIN messages m ON m.rowid = messages_fts.rowid` + messageJoins + `
-		WHERE messages_fts MATCH ? AND ` + visible
-	args := []any{match}
-
-	if chatJID != "" {
-		q += " AND m.chat_jid = ?"
-		args = append(args, chatJID)
-	}
-	limit = clampLimit(limit)
-	q += " ORDER BY bm25(messages_fts) LIMIT ?"
-	args = append(args, limit+1)
-
-	rows, err := s.db.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, false, fmt.Errorf("search: %w", err)
-	}
-	out, err := scanMessages(rows, true)
-	if err != nil {
-		return nil, false, err
-	}
-	more := len(out) > limit
-	if more {
-		out = out[:limit]
-	}
-	if err := s.decorate(ctx, out); err != nil {
-		return nil, false, err
-	}
-	return out, more, nil
-}
-
-// ListChats returns chats most recently active first, and whether there are
-// more. A non-empty query filters on name.
-func (s *Store) ListChats(ctx context.Context, query string, limit, offset int) ([]Chat, bool, error) {
-	// A one to one chat carries no name of its own. WhatsApp never sends one,
-	// because the name belongs to the person rather than the conversation, so
-	// it has to come from the address book. Without this join a freshly synced
-	// account shows hundreds of blank rows.
-	q := `
-		SELECT c.jid,
-		       COALESCE(NULLIF(c.name, ''),
-		                NULLIF(ct.full_name, ''),
-		                NULLIF(ct.business_name, ''),
-		                NULLIF(ct.push_name, ''),
-		                -- Last resort: the phone number, so a chat is always
-		                -- identifiable. Better an unlabelled number than a
-		                -- blank row nobody can act on.
-		                CASE WHEN c.jid LIKE '%@s.whatsapp.net'
-		                     THEN '+' || substr(c.jid, 1, instr(c.jid, '@') - 1)
-		                     -- A LID carries no phone number, so show the
-		                     -- identifier. Unlabelled but addressable beats
-		                     -- blank and invisible.
-		                     ELSE 'Unknown (' || substr(c.jid, 1, instr(c.jid, '@') - 1) || ')'
-		                END,
-		                '') AS display_name,
-		       c.is_group, c.last_message_time
-		FROM chats c
-		LEFT JOIN contacts ct ON ct.jid = c.jid`
-	var args []any
-	if query != "" {
-		q += ` WHERE (c.name LIKE ? COLLATE NOCASE
-		           OR ct.full_name LIKE ? COLLATE NOCASE
-		           OR ct.push_name LIKE ? COLLATE NOCASE
-		           OR c.jid LIKE ?)`
-		like := "%" + query + "%"
-		args = append(args, like, like, like, like)
-	}
-	// jid breaks ties, so chats active in the same second keep one order
-	// from page to page.
-	limit = clampLimit(limit)
-	q += ` ORDER BY c.last_message_time DESC, c.jid LIMIT ? OFFSET ?`
-	args = append(args, limit+1, max(offset, 0))
-
-	rows, err := s.db.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, false, err
-	}
-	defer rows.Close()
-
-	var out []Chat
-	for rows.Next() {
-		var c Chat
-		var ts int64
-		if err := rows.Scan(&c.JID, &c.Name, &c.IsGroup, &ts); err != nil {
-			return nil, false, err
-		}
-		c.LastSeen = time.Unix(ts, 0).UTC()
-		out = append(out, c)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, false, err
-	}
-	if len(out) > limit {
-		return out[:limit], true, nil
-	}
-	return out, false, nil
-}
-
 // SearchContacts looks in the contact table, not in chat names.
 func (s *Store) SearchContacts(ctx context.Context, query string, limit int) ([]Contact, error) {
 	like := "%" + query + "%"
+	args := []any{like, like, like, like}
+	allowed := s.scopeSQL("jid", &args)
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT jid, push_name, business_name, full_name
 		FROM contacts
@@ -536,9 +345,9 @@ func (s *Store) SearchContacts(ctx context.Context, query string, limit int) ([]
 		    OR business_name LIKE ? COLLATE NOCASE
 		    OR full_name LIKE ? COLLATE NOCASE
 		    OR jid LIKE ?)
-		  AND jid NOT LIKE '%@g.us'
+		  AND jid NOT LIKE '%@g.us' AND `+allowed+`
 		ORDER BY full_name, push_name
-		LIMIT ?`, like, like, like, like, clampLimit(limit))
+		LIMIT ?`, append(args, clampLimit(limit))...)
 	if err != nil {
 		return nil, err
 	}
@@ -557,9 +366,11 @@ func (s *Store) SearchContacts(ctx context.Context, query string, limit int) ([]
 
 // Counts reports how much history is stored, for the session health tool.
 func (s *Store) Counts(ctx context.Context) (chats, messages int64, err error) {
-	err = s.db.QueryRowContext(ctx,
-		`SELECT (SELECT COUNT(*) FROM chats), (SELECT COUNT(*) FROM messages m WHERE `+visible+`)`).
-		Scan(&chats, &messages)
+	var args []any
+	chatsAllowed := s.scopeSQL("jid", &args)
+	messagesAllowed := s.scopeSQL("m.chat_jid", &args)
+	err = s.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM chats WHERE `+chatsAllowed+`),
+ (SELECT COUNT(*) FROM messages m WHERE `+visible+` AND `+messagesAllowed+`)`, args...).Scan(&chats, &messages)
 	return
 }
 
@@ -606,6 +417,9 @@ type Media struct {
 // GetMedia returns the attachment metadata stored with a message.
 func (s *Store) GetMedia(ctx context.Context, chatJID, messageID string) (Media, error) {
 	var m Media
+	if !s.Allows(chatJID) {
+		return m, ErrDenied
+	}
 	var viewOnce bool
 	err := s.db.QueryRowContext(ctx, `
 		SELECT media_type, media_url, media_key, file_sha256, file_enc_sha256,
@@ -625,8 +439,13 @@ func (s *Store) GetMedia(ctx context.Context, chatJID, messageID string) (Media,
 // SetMediaPath records where a downloaded attachment landed, so a second
 // request returns the existing file instead of downloading it again.
 func (s *Store) SetMediaPath(ctx context.Context, chatJID, messageID, path string) error {
-	_, err := s.db.ExecContext(ctx,
-		`UPDATE messages SET media_path = ? WHERE chat_jid = ? AND id = ?`,
-		path, chatJID, messageID)
-	return err
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE messages SET media_path=? WHERE chat_jid=? AND id=? AND deleted=0 AND view_once=0`, path, chatJID, messageID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return fmt.Errorf("attachment is no longer available")
+	}
+	return nil
 }

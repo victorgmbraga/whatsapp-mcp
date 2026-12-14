@@ -8,6 +8,18 @@
 
 ## Unreleased
 
+- Read and search both addresses of a conversation when WhatsApp confirms
+  the link. See import limits, unresolved gaps and message and page totals.
+- Save a checkpoint to read new arrivals, including late deliveries. Filter
+  search by date, sent or received messages, and current reaction emoji.
+- Look up group members, admins, settings and profile pictures on demand
+  through `list_chats`. All six tools remain read-only.
+- Optionally limit agent access to exact chat IDs with `WHATSAPP_ALLOWED_CHATS`.
+- Fixed uncached downloads that whatsmeow could not identify. Files over
+  8 MiB stream through temporary authenticated loopback links.
+- Check the WhatsApp Web revision when connecting. A rejected pairing
+  can no longer report success when the QR channel closes.
+
 ---
 
 ## 1.1.0

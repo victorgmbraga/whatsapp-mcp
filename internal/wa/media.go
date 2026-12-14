@@ -27,11 +27,12 @@ type mediaDownloadable struct {
 	mediaType  whatsmeow.MediaType
 }
 
-func (d *mediaDownloadable) GetDirectPath() string    { return d.directPath }
-func (d *mediaDownloadable) GetMediaKey() []byte      { return d.mediaKey }
-func (d *mediaDownloadable) GetFileSHA256() []byte    { return d.fileSHA }
-func (d *mediaDownloadable) GetFileEncSHA256() []byte { return d.fileEncSHA }
-func (d *mediaDownloadable) GetFileLength() uint64    { return d.fileLength }
+func (d *mediaDownloadable) GetMediaType() whatsmeow.MediaType { return d.mediaType }
+func (d *mediaDownloadable) GetDirectPath() string             { return d.directPath }
+func (d *mediaDownloadable) GetMediaKey() []byte               { return d.mediaKey }
+func (d *mediaDownloadable) GetFileSHA256() []byte             { return d.fileSHA }
+func (d *mediaDownloadable) GetFileEncSHA256() []byte          { return d.fileEncSHA }
+func (d *mediaDownloadable) GetFileLength() uint64             { return d.fileLength }
 
 // Attachment is a downloaded file and what is known about it.
 type Attachment struct {
@@ -77,29 +78,55 @@ func (c *Client) DownloadMedia(ctx context.Context, chatJID, messageID string) (
 		kind = whatsmeow.MediaDocument
 	}
 
-	data, err := c.wm.Download(ctx, &mediaDownloadable{
+	// Stream to a private temporary file. Only publish a verified, complete
+	// download, and never hold a large attachment in memory.
+	dir := filepath.Join(c.dataDir, "media", sanitise(chatJID))
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return Attachment{}, fmt.Errorf("cannot create attachment cache")
+	}
+	tmp, err := os.CreateTemp(dir, ".download-*")
+	if err != nil {
+		return Attachment{}, fmt.Errorf("cannot open attachment cache")
+	}
+	defer os.Remove(tmp.Name())
+	err = c.wm.DownloadToFile(ctx, &mediaDownloadable{
 		directPath: directPath(m.MediaURL),
 		mediaKey:   m.MediaKey,
 		fileSHA:    m.FileSHA256,
 		fileEncSHA: m.FileEncSHA,
 		fileLength: m.FileLength,
 		mediaType:  kind,
-	})
+	}, tmp)
+	closeErr := tmp.Close()
+	if err != nil || closeErr != nil {
+		return Attachment{}, fmt.Errorf("could not download or verify attachment")
+	}
+	return c.publishAttachment(ctx, chatJID, messageID, tmp.Name(), att)
+}
+
+// Concurrent downloads may race to finish. Reuse the winner and only clean
+// up the current attempt if indexing fails.
+func (c *Client) publishAttachment(ctx context.Context, chatJID, messageID, tmp string, att Attachment) (Attachment, error) {
+	c.publishMedia.Lock()
+	defer c.publishMedia.Unlock()
+	m, err := c.st.GetMedia(ctx, chatJID, messageID)
 	if err != nil {
-		return Attachment{}, fmt.Errorf("download failed: %w", err)
-	}
-
-	dir := filepath.Join(c.dataDir, "media", sanitise(chatJID))
-	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return Attachment{}, err
 	}
-
-	att.Path = filepath.Join(dir, mediaFileName(messageID, m.Filename, m.MediaType))
-	if err := os.WriteFile(att.Path, data, 0o600); err != nil {
-		return Attachment{}, err
+	if m.MediaPath != "" {
+		if _, err := os.Stat(m.MediaPath); err == nil {
+			att.Path = m.MediaPath
+			return att, nil
+		}
 	}
-
-	_ = c.st.SetMediaPath(ctx, chatJID, messageID, att.Path)
+	att.Path = filepath.Join(filepath.Dir(tmp), mediaFileName(messageID, att.Filename, att.MediaType))
+	if err := os.Rename(tmp, att.Path); err != nil {
+		return Attachment{}, fmt.Errorf("cannot cache attachment")
+	}
+	if err := c.st.SetMediaPath(ctx, chatJID, messageID, att.Path); err != nil {
+		_ = os.Remove(att.Path)
+		return Attachment{}, fmt.Errorf("attachment is no longer available")
+	}
 	return att, nil
 }
 

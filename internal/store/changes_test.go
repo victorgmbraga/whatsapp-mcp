@@ -362,7 +362,11 @@ func TestOldDatabaseIsUpgraded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	for _, col := range []string{"edited_at", "mentions", "view_once", "poll_options"} {
+	// The old database also predates the trigger that references these columns.
+	if _, err := s.db.Exec("DROP TRIGGER reconcile_pending"); err != nil {
+		t.Fatal(err)
+	}
+	for _, col := range []string{"edited_at", "pending_edit", "mentions", "view_once", "poll_options"} {
 		if _, err := s.db.Exec(`ALTER TABLE messages DROP COLUMN ` + col); err != nil {
 			t.Fatalf("make it old: %v", err)
 		}
