@@ -64,8 +64,8 @@ func TestRestrictedHistory(t *testing.T) {
 	if chats, _, err := r.ListChats(ctx, "", 1, 0); err != nil || len(chats) != 1 || chats[0].LinkedJID != "" || chats[0].JID != pn {
 		t.Fatalf("%v %v", chats, err)
 	}
-	if contacts, err := r.SearchContacts(ctx, "Name", 10); err != nil || len(contacts) != 1 || contacts[0].JID != pn {
-		t.Fatalf("%v %v", contacts, err)
+	if contacts, hasMore, err := r.SearchContacts(ctx, "Name", 10); err != nil || hasMore || len(contacts) != 1 || contacts[0].JID != pn {
+		t.Fatalf("%v %v %v", contacts, hasMore, err)
 	}
 	for _, jid := range []string{"", pn} {
 		p, err := r.SearchFiltered(ctx, "day", MessageFilter{ChatJID: jid})
