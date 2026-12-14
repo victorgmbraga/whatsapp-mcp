@@ -528,8 +528,15 @@ func TestSearchContactsHasMoreNoteFoldingAndLinkedJID(t *testing.T) {
 	}
 
 	paged := decode[contactsOut](t, call(t, cs, "search_contacts", map[string]any{"query": "", "limit": 2}))
-	if paged.Count != 2 || !paged.HasMore || paged.Note != untrustedNote {
-		t.Fatalf("expected has_more=true and untrustedNote on paged contacts, got %+v", paged)
+	if paged.Count != 2 || !paged.HasMore || paged.NextOffset != 2 || !strings.HasPrefix(paged.Note, untrustedNote) || !strings.Contains(paged.Note, "next_offset") {
+		t.Fatalf("expected has_more=true, next_offset=2 and pagination note on paged contacts, got %+v", paged)
+	}
+	paged2 := decode[contactsOut](t, call(t, cs, "search_contacts", map[string]any{"query": "", "limit": 2, "offset": paged.NextOffset}))
+	if paged2.Count != 1 || paged2.HasMore || paged2.NextOffset != 0 || paged2.Note != untrustedNote {
+		t.Fatalf("unexpected second contacts page: %+v", paged2)
+	}
+	if !call(t, cs, "search_contacts", map[string]any{"query": "", "offset": -1}).IsError {
+		t.Fatal("expected error for negative search_contacts offset")
 	}
 }
 
@@ -586,6 +593,23 @@ func TestSessionStatusStates(t *testing.T) {
 			status:     wa.Status{Paired: true, Connected: false, DisconnectReason: "client_outdated"},
 			wantSubstr: []string{"client_outdated", "outdated"},
 			forbid:     []string{"reconnects on its own"},
+		},
+		{
+			name:       "connect failure",
+			status:     wa.Status{Paired: true, Connected: false, DisconnectReason: "connect_failure (403 banned)"},
+			wantSubstr: []string{"connect_failure", "permanently"},
+			forbid:     []string{"reconnects on its own"},
+		},
+		{
+			name:       "manual login reconnect",
+			status:     wa.Status{Paired: true, Connected: false, DisconnectReason: "manual_login_reconnect"},
+			wantSubstr: []string{"manual_login_reconnect", "whatsapp-mcp login"},
+			forbid:     []string{"reconnects on its own"},
+		},
+		{
+			name:       "connected with transcription error",
+			status:     wa.Status{Paired: true, Connected: true, Transcription: "groq/whisper-large-v3-turbo", TranscriptionError: "groq rejected the API key (401)"},
+			wantSubstr: []string{"Connected and idle", "transcription failed", "401"},
 		},
 		{
 			name:       "transient disconnect",
@@ -673,5 +697,74 @@ func TestDownloadMediaInlineNoteAndLargeFileMIME(t *testing.T) {
 	}
 	if outLarge.URL == "" || outLarge.Bytes != len(pdfData) {
 		t.Errorf("unexpected large download output: %+v", outLarge)
+	}
+}
+
+func TestAroundMessageFromMePhraseAndChatMoreNote(t *testing.T) {
+	cs, st := session(t)
+	ctx := t.Context()
+	const grp = "120363555@g.us"
+	base := time.Unix(1_700_000_000, 0)
+
+	for i := range 5 {
+		m := store.StoredMessage{Message: store.Message{
+			ID: fmt.Sprintf("M%d", i), ChatJID: grp,
+			Content:   fmt.Sprintf("msg %d", i),
+			Timestamp: base.Add(time.Duration(i) * time.Minute),
+			IsFromMe:  i%2 == 0,
+			MsgType:   "text",
+		}}
+		if i == 1 {
+			m.Content = "emitir nota fiscal hoje"
+		}
+		if i == 3 {
+			m.Content = "nota sobre assunto fiscal"
+		}
+		if err := st.UpsertMessage(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, c := range []string{"1@s.whatsapp.net", "2@s.whatsapp.net", "3@s.whatsapp.net"} {
+		_ = st.UpsertChat(ctx, store.Chat{JID: c, LastSeen: base.Add(time.Duration(i) * time.Minute)})
+	}
+
+	// around_message_id returns centered window.
+	around := decode[listMessagesOut](t, call(t, cs, "list_messages", map[string]any{
+		"chat_jid": grp, "around_message_id": "M2", "limit": 3,
+	}))
+	if around.Count != 3 || around.Messages[0].ID != "M3" || around.Messages[1].ID != "M2" || around.Messages[2].ID != "M1" || !around.HasMore || around.NextCursor == "" {
+		t.Fatalf("around_message_id unexpected: %+v", around)
+	}
+	if !call(t, cs, "list_messages", map[string]any{"around_message_id": "M2"}).IsError {
+		t.Fatal("expected error for around_message_id without chat_jid")
+	}
+
+	// from_me works alone in search_messages and in list_messages.
+	sentSearch := decode[messagesOut](t, call(t, cs, "search_messages", map[string]any{"chat_jid": grp, "from_me": true}))
+	if sentSearch.Count != 3 {
+		t.Fatalf("search_messages from_me=true: got %d want 3", sentSearch.Count)
+	}
+	recvList := decode[listMessagesOut](t, call(t, cs, "list_messages", map[string]any{"chat_jid": grp, "from_me": false}))
+	if recvList.Count != 2 || recvList.Checkpoint != "" {
+		t.Fatalf("list_messages from_me=false: %+v", recvList)
+	}
+	unfiltered := decode[listMessagesOut](t, call(t, cs, "list_messages", map[string]any{"chat_jid": grp}))
+	if !call(t, cs, "list_messages", map[string]any{"chat_jid": grp, "after": unfiltered.Checkpoint, "from_me": true}).IsError {
+		t.Fatal("expected error combining after with from_me")
+	}
+
+	// Exact phrase match in search_messages.
+	phrase := decode[messagesOut](t, call(t, cs, "search_messages", map[string]any{"chat_jid": grp, "query": `"nota fiscal"`}))
+	if phrase.Count != 1 || phrase.Messages[0].ID != "M1" {
+		t.Fatalf("exact phrase search unexpected: %+v", phrase)
+	}
+
+	// list_chats adds pagination hint to Note and rejects negative offset.
+	chats := decode[chatsOut](t, call(t, cs, "list_chats", map[string]any{"limit": 2}))
+	if !chats.HasMore || !strings.Contains(chats.Note, "next_offset") {
+		t.Fatalf("expected list_chats pagination note, got %+v", chats)
+	}
+	if !call(t, cs, "list_chats", map[string]any{"offset": -1}).IsError {
+		t.Fatal("expected error for negative list_chats offset")
 	}
 }

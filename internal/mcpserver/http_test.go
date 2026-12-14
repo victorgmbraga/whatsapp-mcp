@@ -239,3 +239,36 @@ func TestHTTPServerRejectsOversizedRequestBody(t *testing.T) {
 		t.Fatalf("want 413 Request Entity Too Large, got %d", resp.StatusCode)
 	}
 }
+
+func TestDNSRebindingRejectedAcrossAllRoutes(t *testing.T) {
+	const token = "wamcp_test_token_long_enough_to_pass_checks"
+	st, err := store.Open(filepath.Join(t.TempDir(), "m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	httpSrv, err := NewHTTP(Deps{Store: st, Client: &fakeWA{}}, "127.0.0.1:0", token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(httpSrv.Handler)
+	t.Cleanup(ts.Close)
+
+	for _, path := range []string{"/healthz", "/media/not-a-ticket", "/"} {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = "evil.example:8787"
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("%s with evil Host: got %d, want 403", path, resp.StatusCode)
+		}
+	}
+}

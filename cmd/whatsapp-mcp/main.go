@@ -312,8 +312,17 @@ func readToken(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("token file: %w", err)
 	}
+	if info.IsDir() {
+		return "", fmt.Errorf("token file %s is a directory", path)
+	}
 	if info.Mode().Perm()&0o004 != 0 {
 		return "", fmt.Errorf("token file %s is readable by every user on this machine. chmod o-r it", path)
+	}
+	if info.Mode().Perm()&0o002 != 0 {
+		return "", fmt.Errorf("token file %s is writable by every user on this machine. chmod o-w it", path)
+	}
+	if info.Size() > 4096 {
+		return "", fmt.Errorf("token file %s is unexpectedly large", path)
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -349,6 +358,9 @@ func serveHTTPReady(ctx context.Context, deps mcpserver.Deps, addr, token string
 		_ = ln.Close()
 		return err
 	}
+	// Tie request contexts (including open MCP SSE streams) to ctx so SIGTERM
+	// unblocks active streams immediately instead of burning Shutdown's budget.
+	httpSrv.BaseContext = func(net.Listener) context.Context { return ctx }
 
 	fmt.Fprintf(out, "MCP server ready on http://%s\n", bound)
 	if ready != nil {
@@ -373,6 +385,10 @@ func serveHTTPReady(ctx context.Context, deps mcpserver.Deps, addr, token string
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		err := httpSrv.Shutdown(shutdown)
+		if errors.Is(err, context.DeadlineExceeded) {
+			_ = httpSrv.Close()
+			err = nil
+		}
 		<-errCh
 		return err
 	}

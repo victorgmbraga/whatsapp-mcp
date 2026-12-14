@@ -75,10 +75,40 @@ func httpServer(srv *mcp.Server, addr, token string, links *mediaLinks) (*http.S
 
 	return &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           requireLoopbackHost(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}, nil
+}
+
+// requireLoopbackHost extends the MCP SDK's DNS rebinding protection to every
+// HTTP route (including /healthz and /media/{ticket}) whenever the connection
+// arrived over a loopback listener.
+func requireLoopbackHost(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if localAddr, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && localAddr != nil {
+			if isLoopbackHost(localAddr.String()) && !isLoopbackHost(r.Host) {
+				http.Error(w, fmt.Sprintf("Forbidden: invalid Host header %q", r.Host), http.StatusForbidden)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isLoopbackHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // RequireLoopback refuses any listen address that is not a loopback IP or

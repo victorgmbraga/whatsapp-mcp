@@ -67,6 +67,15 @@ func TestTokenFileIsRequiredPrivateAndLongEnough(t *testing.T) {
 	if _, err := readToken(write("public", good, 0o644)); err == nil {
 		t.Error("a token file every user can read should be refused")
 	}
+	if _, err := readToken(write("worldwrite", good, 0o602)); err == nil {
+		t.Error("a token file every user can write should be refused")
+	}
+	if _, err := readToken(dir); err == nil {
+		t.Error("a directory passed as token file should be refused")
+	}
+	if _, err := readToken(write("huge", strings.Repeat("a", 5000), 0o600)); err == nil {
+		t.Error("an oversized token file should be refused")
+	}
 	got, err := readToken(write("ok", good+"\n", 0o640))
 	if err != nil || got != good {
 		t.Errorf("want the trimmed token, got %q, %v", got, err)
@@ -245,6 +254,7 @@ func TestServeHTTPStartupHealthzAndShutdown(t *testing.T) {
 	}
 
 	cancel()
+	start := time.Now()
 	select {
 	case err := <-done:
 		if err != nil {
@@ -252,5 +262,77 @@ func TestServeHTTPStartupHealthzAndShutdown(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for clean HTTP shutdown")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("shutdown took too long: %v", elapsed)
+	}
+}
+
+func TestServeHTTPShutsDownPromptlyWithOpenSSEStream(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	ready := make(chan string, 1)
+	done := make(chan error, 1)
+	const token = "wamcp_" + "0123456789abcdef0123456789abcdef"
+
+	go func() {
+		done <- serveHTTPReady(ctx, mcpserver.Deps{Store: st}, "127.0.0.1:0", token, io.Discard, ready)
+	}()
+
+	var addr string
+	select {
+	case addr = <-ready:
+	case err := <-done:
+		t.Fatalf("serveHTTP exited early: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for HTTP server startup")
+	}
+
+	// Open an MCP session and keep its SSE stream open during shutdown.
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`
+	initReq, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/", strings.NewReader(initBody))
+	initReq.Header.Set("Authorization", "Bearer "+token)
+	initReq.Header.Set("Content-Type", "application/json")
+	initReq.Header.Set("Accept", "application/json, text/event-stream")
+	initResp, err := http.DefaultClient.Do(initReq)
+	if err != nil {
+		t.Fatalf("initialize: %v", err)
+	}
+	sessionID := initResp.Header.Get("Mcp-Session-Id")
+	_, _ = io.ReadAll(initResp.Body)
+	initResp.Body.Close()
+	if initResp.StatusCode != http.StatusOK || sessionID == "" {
+		t.Fatalf("initialize failed: status=%d session=%q", initResp.StatusCode, sessionID)
+	}
+
+	sseReq, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+token)
+	sseReq.Header.Set("Accept", "text/event-stream")
+	sseReq.Header.Set("Mcp-Session-Id", sessionID)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("open SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	start := time.Now()
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("shutdown with open SSE returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for shutdown with open SSE stream")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("shutdown with open SSE stalled for %v (BaseContext not wired?)", elapsed)
 	}
 }
