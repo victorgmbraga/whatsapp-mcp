@@ -366,7 +366,7 @@ func TestOldDatabaseIsUpgraded(t *testing.T) {
 	if _, err := s.db.Exec("DROP TRIGGER reconcile_pending"); err != nil {
 		t.Fatal(err)
 	}
-	for _, col := range []string{"edited_at", "pending_edit", "mentions", "view_once", "poll_options"} {
+	for _, col := range []string{"edited_at", "pending_edit", "mentions", "view_once", "poll_options", "quoted_text"} {
 		if _, err := s.db.Exec(`ALTER TABLE messages DROP COLUMN ` + col); err != nil {
 			t.Fatalf("make it old: %v", err)
 		}

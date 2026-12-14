@@ -13,7 +13,7 @@ import (
 // Scope returns a read view for MCP. The ingest client keeps the original
 // store. nil means unrestricted, an empty but non-nil slice allows nothing.
 func (s *Store) Scope(jids []string) *Store {
-	return &Store{db: s.db, allowed: slices.Clone(jids)}
+	return &Store{db: s.db, rdb: s.rdb, w: s.w, r: s.r, allowed: slices.Clone(jids)}
 }
 
 func (s *Store) Allows(jid string) bool {
@@ -48,17 +48,17 @@ func (s *Store) ObserveLink(ctx context.Context, a, b string) error {
 	if !phoneID.MatchString(a) || !lidID.MatchString(b) {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, "INSERT OR IGNORE INTO chat_links(pn,lid) VALUES (?,?)", a, b)
+	_, err := s.w.ExecContext(ctx, "INSERT OR IGNORE INTO chat_links(pn,lid) VALUES (?,?)", a, b)
 	return err
 }
 
 func (s *Store) RecordBoundary(ctx context.Context, jid string, more bool) error {
-	_, err := s.db.ExecContext(ctx, "INSERT OR REPLACE INTO history_bounds VALUES (?,?)", jid, more)
+	_, err := s.w.ExecContext(ctx, "INSERT OR REPLACE INTO history_bounds VALUES (?,?)", jid, more)
 	return err
 }
 
 func (s *Store) RecordGap(ctx context.Context, jid, id string) error {
-	_, err := s.db.ExecContext(ctx, "INSERT OR IGNORE INTO missing_messages VALUES (?,?)", jid, id)
+	_, err := s.w.ExecContext(ctx, "INSERT OR IGNORE INTO missing_messages VALUES (?,?)", jid, id)
 	return err
 }
 
@@ -93,7 +93,7 @@ func (s *Store) History(ctx context.Context, jid string) (History, error) {
 	gaps := s.chatFilter("g.chat_jid", jid, h.LinkedJID, &args)
 	bounds := s.chatFilter("jid", jid, h.LinkedJID, &args)
 	var n, more int
-	err := s.db.QueryRowContext(ctx, `SELECT count(*),coalesce(max(more_on_phone),0),
+	err := s.r.QueryRowContext(ctx, `SELECT count(*),coalesce(max(more_on_phone),0),
   (SELECT count(*) FROM missing_messages g WHERE `+gaps+`
    AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.chat_jid=g.chat_jid AND m.id=g.id))
   FROM history_bounds WHERE `+bounds, args...).Scan(&n, &more, &h.Missing)
@@ -126,7 +126,7 @@ func (s *Store) LinkedChat(ctx context.Context, jid string) (string, error) {
 		return "", nil
 	}
 	var other string
-	err := s.db.QueryRowContext(ctx, `SELECT peer FROM chat_peers WHERE jid=?`, jid).Scan(&other)
+	err := s.r.QueryRowContext(ctx, `SELECT peer FROM chat_peers WHERE jid=?`, jid).Scan(&other)
 	if err == sql.ErrNoRows || !s.Allows(other) {
 		return "", nil
 	}
@@ -141,7 +141,7 @@ func (s *Store) TargetChat(ctx context.Context, jid, id string) string {
 		return jid
 	}
 	var target string
-	if err := s.db.QueryRowContext(ctx, `SELECT chat_jid FROM messages
+	if err := s.r.QueryRowContext(ctx, `SELECT chat_jid FROM messages
     WHERE chat_jid IN (?,?) AND id=? ORDER BY chat_jid=? DESC LIMIT 1`, jid, other, id, jid).Scan(&target); err == nil {
 		return target
 	}
@@ -151,7 +151,7 @@ func (s *Store) TargetChat(ctx context.Context, jid, id string) string {
 // ResolveGap is also needed for decrypted control events: these never
 // create a messages row under their own ID.
 func (s *Store) ResolveGap(ctx context.Context, jid, id string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM missing_messages WHERE id=? AND
+	_, err := s.w.ExecContext(ctx, `DELETE FROM missing_messages WHERE id=? AND
   (chat_jid=? OR chat_jid IN (SELECT peer FROM chat_peers WHERE jid=?))`, id, jid, jid)
 	return err
 }

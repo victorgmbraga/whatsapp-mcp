@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS messages (
 	is_from_me      INTEGER NOT NULL DEFAULT 0,
 	msg_type        TEXT    NOT NULL DEFAULT 'text',
 	quoted_id       TEXT    NOT NULL DEFAULT '',
+	quoted_text     TEXT    NOT NULL DEFAULT '',
 	media_type      TEXT    NOT NULL DEFAULT '',
 	filename        TEXT    NOT NULL DEFAULT '',
 	media_url       TEXT    NOT NULL DEFAULT '',
@@ -116,6 +117,8 @@ CREATE TABLE IF NOT EXISTS reactions (
 	PRIMARY KEY (chat_jid, target_id, sender_jid)
 );
 
+CREATE INDEX IF NOT EXISTS idx_reactions_emoji ON reactions(emoji, chat_jid, target_id) WHERE emoji <> '';
+
 -- One row per voter and poll, like reactions. options holds the hex SHA-256
 -- of each chosen option's name, which is how WhatsApp sends a vote. An empty
 -- value is a withdrawn vote, kept so an older one cannot come back.
@@ -130,31 +133,36 @@ CREATE TABLE IF NOT EXISTS poll_votes (
 	PRIMARY KEY (chat_jid, poll_id, voter_jid)
 );
 
--- External-content FTS5 index over message bodies and voice transcripts.
--- remove_diacritics 2 makes "Jose" match "José".
+` + ftsSchema
+
+// External-content FTS5 index over message bodies, voice transcripts and
+// attachment filenames. remove_diacritics 2 makes "Jose" match "José".
+const ftsSchema = `
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 	content,
 	transcript,
-	content      = 'messages',
+	filename,
+	content       = 'messages',
 	content_rowid = 'rowid',
-	tokenize     = "unicode61 remove_diacritics 2"
+	tokenize      = "unicode61 remove_diacritics 2"
 );
 
 CREATE TRIGGER IF NOT EXISTS messages_fts_insert AFTER INSERT ON messages BEGIN
-	INSERT INTO messages_fts(rowid, content, transcript)
-	VALUES (new.rowid, new.content, new.transcript);
+	INSERT INTO messages_fts(rowid, content, transcript, filename)
+	VALUES (new.rowid, new.content, new.transcript, new.filename);
 END;
 
 CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages BEGIN
-	INSERT INTO messages_fts(messages_fts, rowid, content, transcript)
-	VALUES ('delete', old.rowid, old.content, old.transcript);
+	INSERT INTO messages_fts(messages_fts, rowid, content, transcript, filename)
+	VALUES ('delete', old.rowid, old.content, old.transcript, old.filename);
 END;
 
-CREATE TRIGGER IF NOT EXISTS messages_fts_update AFTER UPDATE ON messages BEGIN
-	INSERT INTO messages_fts(messages_fts, rowid, content, transcript)
-	VALUES ('delete', old.rowid, old.content, old.transcript);
-	INSERT INTO messages_fts(rowid, content, transcript)
-	VALUES (new.rowid, new.content, new.transcript);
+CREATE TRIGGER IF NOT EXISTS messages_fts_update AFTER UPDATE OF content, transcript, filename ON messages
+WHEN old.content <> new.content OR old.transcript <> new.transcript OR old.filename <> new.filename BEGIN
+	INSERT INTO messages_fts(messages_fts, rowid, content, transcript, filename)
+	VALUES ('delete', old.rowid, old.content, old.transcript, old.filename);
+	INSERT INTO messages_fts(rowid, content, transcript, filename)
+	VALUES (new.rowid, new.content, new.transcript, new.filename);
 END;
 `
 
@@ -167,13 +175,21 @@ CREATE VIEW IF NOT EXISTS chat_peers AS
  SELECT pn AS jid, lid AS peer FROM verified_links
  UNION ALL SELECT lid, pn FROM verified_links;
 
-CREATE TRIGGER IF NOT EXISTS reconcile_pending BEFORE INSERT ON messages
+DROP TRIGGER IF EXISTS reconcile_pending;
+CREATE TRIGGER reconcile_pending BEFORE INSERT ON messages
 WHEN new.deleted = 0 AND new.edited_at = 0 AND new.msg_type <> ''
  AND EXISTS (SELECT 1 FROM chat_peers WHERE jid = new.chat_jid)
 BEGIN
  UPDATE messages SET chat_jid = new.chat_jid, sender_jid = new.sender_jid
  WHERE chat_jid = (SELECT peer FROM chat_peers WHERE jid = new.chat_jid)
    AND id = new.id AND pending_edit = 1 AND is_from_me = new.is_from_me
+   AND NOT EXISTS (SELECT 1 FROM messages WHERE chat_jid = new.chat_jid AND id = new.id);
+
+ INSERT INTO messages (id, chat_jid, timestamp, deleted)
+ SELECT new.id, new.chat_jid, m.timestamp, 1
+ FROM messages m
+ WHERE m.chat_jid = (SELECT peer FROM chat_peers WHERE jid = new.chat_jid)
+   AND m.id = new.id AND m.deleted = 1
    AND NOT EXISTS (SELECT 1 FROM messages WHERE chat_jid = new.chat_jid AND id = new.id);
 
  INSERT INTO reactions (chat_jid, target_id, sender_jid, is_from_me, emoji, sent_at_ms)
@@ -192,5 +208,24 @@ BEGIN
  WHERE chat_jid = (SELECT peer FROM chat_peers WHERE jid = new.chat_jid)
    AND target_id = new.id
    AND NOT EXISTS (SELECT 1 FROM messages WHERE chat_jid = reactions.chat_jid AND id = new.id);
+
+ INSERT INTO poll_votes (chat_jid, poll_id, voter_jid, is_from_me, options, sent_at_ms)
+ SELECT new.chat_jid, poll_id,
+        CASE WHEN is_from_me THEN voter_jid
+             WHEN voter_jid = v.chat_jid THEN new.chat_jid
+             ELSE voter_jid END,
+        is_from_me, options, sent_at_ms
+ FROM poll_votes v
+ WHERE v.chat_jid = (SELECT peer FROM chat_peers WHERE jid = new.chat_jid)
+   AND v.poll_id = new.id
+   AND NOT EXISTS (SELECT 1 FROM messages WHERE chat_jid = v.chat_jid AND id = new.id)
+ ON CONFLICT(chat_jid, poll_id, voter_jid) DO UPDATE SET
+   options = excluded.options, is_from_me = excluded.is_from_me, sent_at_ms = excluded.sent_at_ms
+ WHERE excluded.sent_at_ms >= poll_votes.sent_at_ms;
+
+ DELETE FROM poll_votes
+ WHERE chat_jid = (SELECT peer FROM chat_peers WHERE jid = new.chat_jid)
+   AND poll_id = new.id
+   AND NOT EXISTS (SELECT 1 FROM messages WHERE chat_jid = poll_votes.chat_jid AND id = new.id);
 END;
 `

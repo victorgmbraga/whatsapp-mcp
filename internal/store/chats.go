@@ -24,15 +24,22 @@ func (s *Store) Chats(ctx context.Context, query, jid string, limit, offset int)
     SELECT pn,lid FROM verified_links WHERE ` + allowedPN + " AND " + allowedLID + `
  ), names AS (
  SELECT coalesce(p.lid,l.lid,c.jid) AS canonical, coalesce(p.pn,l.pn,'') AS linked,
-    c.jid, c.is_group, c.last_message_time, c.name, ct.full_name, ct.business_name, ct.push_name
+    c.jid, c.is_group, c.last_message_time, c.name,
+    ct.full_name, ct.business_name, ct.push_name,
+    p_ct.full_name AS p_full_name, p_ct.business_name AS p_business_name, p_ct.push_name AS p_push_name
  FROM chats c
  LEFT JOIN pairs p ON c.jid=p.pn
  LEFT JOIN pairs l ON c.jid=l.lid
  LEFT JOIN contacts ct ON ct.jid=c.jid
+ LEFT JOIN contacts p_ct ON p_ct.jid=coalesce(p.lid,l.pn)
  WHERE ` + allowed + `
  )
  SELECT canonical, linked,
-   coalesce(nullif(max(name),''),nullif(max(full_name),''),nullif(max(business_name),''),nullif(max(push_name),''),
+   coalesce(CASE WHEN max(is_group) = 1 THEN nullif(max(name),'') END,
+            nullif(max(full_name),''), nullif(max(p_full_name),''),
+            nullif(max(business_name),''), nullif(max(p_business_name),''),
+            nullif(max(name),''),
+            nullif(max(push_name),''), nullif(max(p_push_name),''),
     CASE WHEN canonical LIKE '%@s.whatsapp.net' THEN '+'||substr(canonical,1,instr(canonical,'@')-1)
     ELSE 'Unknown ('||substr(canonical,1,instr(canonical,'@')-1)||')' END),
     max(is_group), max(last_message_time)
@@ -43,13 +50,13 @@ func (s *Store) Chats(ctx context.Context, query, jid string, limit, offset int)
 	}
 	q += " GROUP BY canonical,linked"
 	if query != "" {
-		like := "%" + query + "%"
-		q += " HAVING max(name LIKE ? OR full_name LIKE ? OR push_name LIKE ? OR business_name LIKE ? OR canonical LIKE ? OR linked LIKE ?)"
-		args = append(args, like, like, like, like, like, like)
+		like := likePattern(query)
+		q += ` HAVING max(fold(name) LIKE fold(?) ESCAPE '\' OR fold(full_name) LIKE fold(?) ESCAPE '\' OR fold(p_full_name) LIKE fold(?) ESCAPE '\' OR fold(push_name) LIKE fold(?) ESCAPE '\' OR fold(p_push_name) LIKE fold(?) ESCAPE '\' OR fold(business_name) LIKE fold(?) ESCAPE '\' OR fold(p_business_name) LIKE fold(?) ESCAPE '\' OR fold(canonical) LIKE fold(?) ESCAPE '\' OR fold(linked) LIKE fold(?) ESCAPE '\')`
+		args = append(args, like, like, like, like, like, like, like, like, like)
 	}
 	limit = clampLimit(limit)
 	q += " ORDER BY max(last_message_time) DESC, canonical LIMIT ? OFFSET ?"
-	rows, err := s.db.QueryContext(ctx, q, append(args, limit+1, max(offset, 0))...)
+	rows, err := s.r.QueryContext(ctx, q, append(args, limit+1, max(offset, 0))...)
 	if err != nil {
 		return nil, false, err
 	}

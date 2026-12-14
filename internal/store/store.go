@@ -8,19 +8,70 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
-	_ "modernc.org/sqlite" // pure Go driver, so the binary cross-compiles
+	"golang.org/x/text/unicode/norm"
+	"modernc.org/sqlite" // pure Go driver, so the binary cross-compiles
 )
+
+func init() {
+	if err := sqlite.RegisterDeterministicScalarFunction("fold", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		if len(args) == 0 || args[0] == nil {
+			return nil, nil
+		}
+		var s string
+		switch v := args[0].(type) {
+		case string:
+			s = v
+		case []byte:
+			s = string(v)
+		default:
+			s = fmt.Sprint(v)
+		}
+		return foldText(s), nil
+	}); err != nil {
+		panic(fmt.Errorf("register fold function: %w", err))
+	}
+}
+
+func foldText(s string) string {
+	decomposed := norm.NFD.String(s)
+	var b strings.Builder
+	b.Grow(len(decomposed))
+	for _, r := range decomposed {
+		if unicode.Is(unicode.Mn, r) {
+			continue
+		}
+		b.WriteRune(unicode.ToLower(r))
+	}
+	return b.String()
+}
+
+func likePattern(raw string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return "%" + r.Replace(raw) + "%"
+}
+
+type queryExecer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
 
 // Store owns the message database.
 type Store struct {
 	db      *sql.DB
+	rdb     *sql.DB
+	w       queryExecer
+	r       queryExecer
 	allowed []string
 }
 
@@ -37,6 +88,7 @@ type Message struct {
 	MsgType    string    `json:"type"`
 	MediaType  string    `json:"media_type,omitempty"`
 	Filename   string    `json:"filename,omitempty"`
+	Transcript string    `json:"transcript,omitempty"`
 
 	// Edited is true when the text shown is the sender's correction rather
 	// than what they first wrote.
@@ -86,6 +138,7 @@ type Chat struct {
 
 // Contact is a person, resolved from push names and the address book.
 type Contact struct {
+	LinkedJID    string `json:"linked_jid,omitempty"`
 	JID          string `json:"jid"`
 	PushName     string `json:"push_name,omitempty"`
 	BusinessName string `json:"business_name,omitempty"`
@@ -95,8 +148,11 @@ type Contact struct {
 // Open opens the database at path, creating it and its parent directory if
 // needed, and applies the schema.
 func Open(path string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, fmt.Errorf("create data directory: %w", err)
+	isMem := path == ":memory:" || strings.HasPrefix(path, ":memory:")
+	if !isMem {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return nil, fmt.Errorf("create data directory: %w", err)
+		}
 	}
 
 	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)")
@@ -117,28 +173,49 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("upgrade schema: %w", err)
 	}
 
-	return &Store{db: db}, nil
+	var rdb *sql.DB
+	if isMem {
+		rdb = db
+	} else {
+		rdb, err = sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)")
+		if err != nil {
+			db.Close()
+			return nil, fmt.Errorf("open read database: %w", err)
+		}
+		rdb.SetMaxOpenConns(4)
+		if err := rdb.Ping(); err != nil {
+			rdb.Close()
+			db.Close()
+			return nil, fmt.Errorf("ping read database: %w", err)
+		}
+	}
+
+	return &Store{db: db, rdb: rdb, w: db, r: rdb}, nil
+}
+
+func tableColumns(db *sql.DB, table string) (map[string]bool, error) {
+	rows, err := db.Query(`SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cols := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		cols[name] = true
+	}
+	return cols, rows.Err()
 }
 
 // migrate brings a database made by an older version up to the current
 // schema. CREATE TABLE IF NOT EXISTS leaves an existing table as it was, so a
 // column added since has to be added here.
 func migrate(db *sql.DB) error {
-	rows, err := db.Query(`SELECT name FROM pragma_table_info('messages')`)
+	have, err := tableColumns(db, "messages")
 	if err != nil {
-		return err
-	}
-	have := map[string]bool{}
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			rows.Close()
-			return err
-		}
-		have[name] = true
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
 		return err
 	}
 
@@ -148,6 +225,7 @@ func migrate(db *sql.DB) error {
 		{"mentions", "TEXT NOT NULL DEFAULT ''"},
 		{"view_once", "INTEGER NOT NULL DEFAULT 0"},
 		{"poll_options", "TEXT NOT NULL DEFAULT ''"},
+		{"quoted_text", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if have[col.name] {
 			continue
@@ -156,16 +234,89 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 	}
+
+	var userVersion int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&userVersion); err != nil {
+		return err
+	}
+	ftsCols, err := tableColumns(db, "messages_fts")
+	if err != nil {
+		return err
+	}
+	if !ftsCols["filename"] || userVersion < 2 {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.Exec(`
+			DROP TRIGGER IF EXISTS messages_fts_insert;
+			DROP TRIGGER IF EXISTS messages_fts_delete;
+			DROP TRIGGER IF EXISTS messages_fts_update;
+			DROP TABLE IF EXISTS messages_fts;
+		` + ftsSchema + `
+			INSERT INTO messages_fts(messages_fts) VALUES('rebuild');
+			PRAGMA user_version = 2;
+		`); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+
 	_, err = db.Exec(reconcileSchema)
 	return err
 }
 
 // Close releases the database.
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	var err error
+	if s.rdb != nil && s.rdb != s.db {
+		err = s.rdb.Close()
+	}
+	if s.db != nil {
+		err = errors.Join(err, s.db.Close())
+	}
+	return err
+}
+
+// Batch runs fn inside a single write transaction. Nested calls reuse the
+// enclosing transaction.
+func (s *Store) Batch(ctx context.Context, fn func(tx *Store) error) error {
+	if s.w != s.db {
+		return fn(s)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	txStore := &Store{
+		db:      s.db,
+		rdb:     s.rdb,
+		w:       tx,
+		r:       tx,
+		allowed: s.allowed,
+	}
+	if err := fn(txStore); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
 
 // UpsertChat records a chat, keeping the newest last-message time.
 func (s *Store) UpsertChat(ctx context.Context, c Chat) error {
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.w.ExecContext(ctx, `
 		INSERT INTO chats (jid, name, is_group, last_message_time)
 		VALUES (?, ?, ?, ?)
 		ON CONFLICT(jid) DO UPDATE SET
@@ -179,7 +330,7 @@ func (s *Store) UpsertChat(ctx context.Context, c Chat) error {
 // UpsertContact records a contact. Empty fields never overwrite known ones,
 // because push names arrive piecemeal and a later blank must not erase a name.
 func (s *Store) UpsertContact(ctx context.Context, c Contact) error {
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.w.ExecContext(ctx, `
 		INSERT INTO contacts (jid, push_name, business_name, full_name)
 		VALUES (?, ?, ?, ?)
 		ON CONFLICT(jid) DO UPDATE SET
@@ -195,13 +346,13 @@ type StoredMessage struct {
 	Message
 	// MediaURL holds WhatsApp's direct path for the attachment, the part of
 	// the address whatsmeow needs to fetch it. Older rows hold the full URL.
-	MediaURL   string
-	MediaKey   []byte
-	FileSHA256 []byte
-	FileEncSHA []byte
-	FileLength uint64
-	MediaPath  string
-	Transcript string
+	MediaURL       string
+	MediaKey       []byte
+	FileSHA256     []byte
+	FileEncSHA     []byte
+	FileLength     uint64
+	MediaPath      string
+	QuotedFallback string
 	// MentionJIDs are the JIDs the message @-mentions.
 	MentionJIDs []string
 	// PollOptions are a poll's option names, in order.
@@ -224,6 +375,17 @@ type StoredMessage struct {
 //   - A poll keeps the options it was first stored with, which may have had
 //     options added since.
 func (s *Store) UpsertMessage(ctx context.Context, m StoredMessage) error {
+	if m.ViewOnce {
+		m.MediaPath = ""
+		m.Transcript = ""
+		m.MediaType = ""
+		m.Filename = ""
+		m.MediaURL = ""
+		m.MediaKey = nil
+		m.FileSHA256 = nil
+		m.FileEncSHA = nil
+		m.FileLength = 0
+	}
 	// The attachment is filled in once, by the first copy that has one. A
 	// copy marked view-once carries none, and takes away what an unmarked
 	// copy left.
@@ -242,13 +404,13 @@ func (s *Store) UpsertMessage(ctx context.Context, m StoredMessage) error {
 		pollOptions = string(b)
 	}
 
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.w.ExecContext(ctx, `
 		INSERT INTO messages (
 			id, chat_jid, sender_jid, content, timestamp, is_from_me, msg_type,
-			quoted_id, media_type, filename, media_url, media_key, file_sha256,
+			quoted_id, quoted_text, media_type, filename, media_url, media_key, file_sha256,
 			file_enc_sha256, file_length, media_path, transcript, mentions,
 			view_once, poll_options
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(chat_jid, id) DO UPDATE SET
 			pending_edit = 0,
 			content = CASE
@@ -265,14 +427,21 @@ func (s *Store) UpsertMessage(ctx context.Context, m StoredMessage) error {
 			sender_jid = CASE WHEN messages.sender_jid = '' THEN excluded.sender_jid ELSE messages.sender_jid END,
 			msg_type   = CASE WHEN messages.deleted = 0 AND excluded.msg_type  <> '' THEN excluded.msg_type  ELSE messages.msg_type  END,
 			quoted_id  = CASE WHEN messages.deleted = 0 AND excluded.quoted_id <> '' THEN excluded.quoted_id ELSE messages.quoted_id END,
+			quoted_text = CASE WHEN messages.deleted = 0 AND messages.quoted_text = '' THEN excluded.quoted_text ELSE messages.quoted_text END,
 			view_once  = MAX(messages.view_once, excluded.view_once),
 			poll_options = CASE WHEN messages.deleted = 0 AND messages.poll_options = '' THEN excluded.poll_options ELSE messages.poll_options END,
 			`+strings.Join([]string{fill("media_type"), fill("filename"), fill("media_url"), fill("media_key"),
 		fill("file_sha256"), fill("file_enc_sha256"), fill("file_length")}, ",\n\t\t\t")+`,
-			media_path = CASE WHEN messages.deleted = 0 AND excluded.media_path <> '' THEN excluded.media_path ELSE messages.media_path END,
-			transcript = CASE WHEN messages.deleted = 0 AND excluded.transcript <> '' THEN excluded.transcript ELSE messages.transcript END`,
+			media_path = CASE
+				WHEN excluded.view_once = 1 THEN ''
+				WHEN messages.deleted = 0 AND messages.view_once = 0 AND excluded.media_path <> '' THEN excluded.media_path
+				ELSE messages.media_path END,
+			transcript = CASE
+				WHEN excluded.view_once = 1 THEN ''
+				WHEN messages.deleted = 0 AND messages.view_once = 0 AND excluded.transcript <> '' THEN excluded.transcript
+				ELSE messages.transcript END`,
 		m.ID, m.ChatJID, m.SenderJID, m.Content, m.Timestamp.Unix(), m.IsFromMe,
-		m.MsgType, m.QuotedID, m.MediaType, m.Filename, m.MediaURL, m.MediaKey,
+		m.MsgType, m.QuotedID, m.QuotedFallback, m.MediaType, m.Filename, m.MediaURL, m.MediaKey,
 		m.FileSHA256, m.FileEncSHA, m.FileLength, m.MediaPath, m.Transcript,
 		strings.Join(m.MentionJIDs, " "), m.ViewOnce, pollOptions)
 	return err
@@ -286,22 +455,43 @@ func (s *Store) UpsertMessage(ctx context.Context, m StoredMessage) error {
 // than showing nothing, which would read as a reply to an empty message.
 const messageColumns = `
 	m.id, m.chat_jid,
-	COALESCE(NULLIF(c.name, ''), NULLIF(cc.full_name, ''), NULLIF(cc.business_name, ''), NULLIF(cc.push_name, ''), ''),
+	COALESCE(CASE WHEN COALESCE(c.is_group, cp_c.is_group, 0) = 1 THEN NULLIF(c.name, '') END,
+	         NULLIF(cc.full_name, ''), NULLIF(cp_cc.full_name, ''),
+	         NULLIF(cc.business_name, ''), NULLIF(cp_cc.business_name, ''),
+	         NULLIF(c.name, ''), NULLIF(cp_c.name, ''),
+	         NULLIF(cc.push_name, ''), NULLIF(cp_cc.push_name, ''), ''),
 	m.sender_jid,
-	COALESCE(NULLIF(ct.full_name, ''), NULLIF(ct.business_name, ''), NULLIF(ct.push_name, ''), ''),
-	m.content, m.timestamp, m.is_from_me, m.msg_type, m.media_type, m.filename,
+	COALESCE(NULLIF(ct.full_name, ''), NULLIF(cp_ct.full_name, ''),
+	         NULLIF(ct.business_name, ''), NULLIF(cp_ct.business_name, ''),
+	         NULLIF(ct.push_name, ''), NULLIF(cp_ct.push_name, ''), ''),
+	m.content, m.timestamp, m.is_from_me, m.msg_type, m.media_type, m.filename, m.transcript,
 	m.edited_at > 0, m.quoted_id,
-	COALESCE(CASE
-		WHEN q.deleted = 1 THEN '[deleted]'
-		WHEN length(q.content) > 200 THEN substr(q.content, 1, 200) || '…'
-		ELSE q.content END, ''),
+	CASE
+		WHEN q.id IS NOT NULL THEN CASE
+			WHEN q.deleted = 1 THEN '[deleted]'
+			WHEN length(COALESCE(NULLIF(q.transcript, ''), q.content)) > 200 THEN substr(COALESCE(NULLIF(q.transcript, ''), q.content), 1, 200) || '…'
+			ELSE COALESCE(NULLIF(q.transcript, ''), q.content) END
+		WHEN qp.id IS NOT NULL THEN CASE
+			WHEN qp.deleted = 1 THEN '[deleted]'
+			WHEN length(COALESCE(NULLIF(qp.transcript, ''), qp.content)) > 200 THEN substr(COALESCE(NULLIF(qp.transcript, ''), qp.content), 1, 200) || '…'
+			ELSE COALESCE(NULLIF(qp.transcript, ''), qp.content) END
+		WHEN length(m.quoted_text) > 200 THEN substr(m.quoted_text, 1, 200) || '…'
+		ELSE m.quoted_text END,
 	m.view_once = 1, m.mentions, m.poll_options, m.rowid`
 
-const messageJoins = `
-	LEFT JOIN chats    c  ON c.jid  = m.chat_jid
+func (s *Store) messageJoins(args *[]any) string {
+	return `
+	LEFT JOIN chat_peers cp_chat ON cp_chat.jid = m.chat_jid AND ` + s.scopeSQL("cp_chat.peer", args) + `
+	LEFT JOIN chats c ON c.jid = m.chat_jid
+	LEFT JOIN chats cp_c ON cp_c.jid = cp_chat.peer
 	LEFT JOIN contacts cc ON cc.jid = m.chat_jid
+	LEFT JOIN contacts cp_cc ON cp_cc.jid = cp_chat.peer
+	LEFT JOIN chat_peers cp_sender ON cp_sender.jid = m.sender_jid
 	LEFT JOIN contacts ct ON ct.jid = m.sender_jid
-	LEFT JOIN messages q  ON m.quoted_id <> '' AND q.chat_jid = m.chat_jid AND q.id = m.quoted_id`
+	LEFT JOIN contacts cp_ct ON cp_ct.jid = cp_sender.peer
+	LEFT JOIN messages q ON m.quoted_id <> '' AND q.chat_jid = m.chat_jid AND q.id = m.quoted_id
+	LEFT JOIN messages qp ON m.quoted_id <> '' AND q.id IS NULL AND cp_chat.peer IS NOT NULL AND qp.chat_jid = cp_chat.peer AND qp.id = m.quoted_id`
+}
 
 // visible is what every read filters on. Deleted messages are gone, as they
 // are on the phone. Reactions now live in their own table; rows typed
@@ -319,7 +509,7 @@ func scanMessages(rows *sql.Rows, withSnippet bool) ([]Message, error) {
 		var ts int64
 		dest := []any{&m.ID, &m.ChatJID, &m.ChatName, &m.SenderJID,
 			&m.SenderName, &m.Content, &ts, &m.IsFromMe, &m.MsgType,
-			&m.MediaType, &m.Filename, &m.Edited, &m.QuotedID, &m.QuotedText,
+			&m.MediaType, &m.Filename, &m.Transcript, &m.Edited, &m.QuotedID, &m.QuotedText,
 			&m.ViewOnce, &m.mentionJIDs, &m.pollOptions, &m.arrival}
 		if withSnippet {
 			dest = append(dest, &m.Snippet)
@@ -333,35 +523,59 @@ func scanMessages(rows *sql.Rows, withSnippet bool) ([]Message, error) {
 	return out, rows.Err()
 }
 
-// SearchContacts looks in the contact table, not in chat names.
-func (s *Store) SearchContacts(ctx context.Context, query string, limit int) ([]Contact, error) {
-	like := "%" + query + "%"
-	args := []any{like, like, like, like}
-	allowed := s.scopeSQL("jid", &args)
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT jid, push_name, business_name, full_name
-		FROM contacts
-		WHERE (push_name LIKE ? COLLATE NOCASE
-		    OR business_name LIKE ? COLLATE NOCASE
-		    OR full_name LIKE ? COLLATE NOCASE
-		    OR jid LIKE ?)
-		  AND jid NOT LIKE '%@g.us' AND `+allowed+`
-		ORDER BY full_name, push_name
-		LIMIT ?`, append(args, clampLimit(limit))...)
+// SearchContacts looks in the contact table, merging verified PN/LID pairs.
+func (s *Store) SearchContacts(ctx context.Context, query string, limit int) ([]Contact, bool, error) {
+	var args []any
+	allowedPN := s.scopeSQL("pn", &args)
+	allowedLID := s.scopeSQL("lid", &args)
+	allowed := s.scopeSQL("ct.jid", &args)
+	q := `WITH pairs AS MATERIALIZED (
+		SELECT pn, lid FROM verified_links WHERE ` + allowedPN + ` AND ` + allowedLID + `
+	), merged AS (
+		SELECT coalesce(p.lid, l.lid, ct.jid) AS canonical,
+		       coalesce(p.pn, l.pn, '') AS linked,
+		       ct.push_name, ct.business_name, ct.full_name
+		FROM contacts ct
+		LEFT JOIN pairs p ON ct.jid = p.pn
+		LEFT JOIN pairs l ON ct.jid = l.lid
+		WHERE ct.jid NOT LIKE '%@g.us' AND ` + allowed + `
+	)
+	SELECT canonical, linked,
+	       coalesce(nullif(max(push_name), ''), ''),
+	       coalesce(nullif(max(business_name), ''), ''),
+	       coalesce(nullif(max(full_name), ''), '')
+	FROM merged
+	GROUP BY canonical, linked`
+	if query != "" {
+		like := likePattern(query)
+		q += ` HAVING max(fold(push_name) LIKE fold(?) ESCAPE '\' OR fold(business_name) LIKE fold(?) ESCAPE '\' OR fold(full_name) LIKE fold(?) ESCAPE '\' OR fold(canonical) LIKE fold(?) ESCAPE '\' OR fold(linked) LIKE fold(?) ESCAPE '\')`
+		args = append(args, like, like, like, like, like)
+	}
+	limit = clampLimit(limit)
+	q += ` ORDER BY (coalesce(nullif(max(full_name), ''), '') = '') ASC,
+	                fold(coalesce(nullif(max(full_name), ''), '')),
+	                fold(coalesce(nullif(max(business_name), ''), '')),
+	                fold(coalesce(nullif(max(push_name), ''), '')),
+	                canonical
+	       LIMIT ?`
+	rows, err := s.r.QueryContext(ctx, q, append(args, limit+1)...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
 
 	var out []Contact
 	for rows.Next() {
 		var c Contact
-		if err := rows.Scan(&c.JID, &c.PushName, &c.BusinessName, &c.FullName); err != nil {
-			return nil, err
+		if err := rows.Scan(&c.JID, &c.LinkedJID, &c.PushName, &c.BusinessName, &c.FullName); err != nil {
+			return nil, false, err
 		}
 		out = append(out, c)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	return out[:min(limit, len(out))], len(out) > limit, nil
 }
 
 // Counts reports how much history is stored, for the session health tool.
@@ -369,7 +583,7 @@ func (s *Store) Counts(ctx context.Context) (chats, messages int64, err error) {
 	var args []any
 	chatsAllowed := s.scopeSQL("jid", &args)
 	messagesAllowed := s.scopeSQL("m.chat_jid", &args)
-	err = s.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM chats WHERE `+chatsAllowed+`),
+	err = s.r.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM chats WHERE `+chatsAllowed+`),
  (SELECT COUNT(*) FROM messages m WHERE `+visible+` AND `+messagesAllowed+`)`, args...).Scan(&chats, &messages)
 	return
 }
@@ -378,7 +592,8 @@ func (s *Store) Counts(ctx context.Context) (chats, messages int64, err error) {
 //
 // FTS5 treats characters like ", *, ^, (, ) and NEAR as syntax, so raw user
 // text is a syntax error waiting to happen. Every term is quoted, which makes
-// it a literal, and the terms are ANDed.
+// it a literal, and the terms are ANDed. A trailing * is kept outside the
+// quotes as an FTS5 prefix wildcard when the stem is non-empty.
 func ftsQuery(raw string) string {
 	fields := strings.Fields(raw)
 	if len(fields) == 0 {
@@ -386,8 +601,14 @@ func ftsQuery(raw string) string {
 	}
 	quoted := make([]string, 0, len(fields))
 	for _, f := range fields {
-		f = strings.ReplaceAll(f, `"`, `""`)
-		quoted = append(quoted, `"`+f+`"`)
+		stem := strings.TrimRight(f, "*")
+		if len(stem) < len(f) && stem != "" {
+			escaped := strings.ReplaceAll(stem, `"`, `""`)
+			quoted = append(quoted, `"`+escaped+`"*`)
+		} else {
+			escaped := strings.ReplaceAll(f, `"`, `""`)
+			quoted = append(quoted, `"`+escaped+`"`)
+		}
 	}
 	return strings.Join(quoted, " AND ")
 }
@@ -421,7 +642,7 @@ func (s *Store) GetMedia(ctx context.Context, chatJID, messageID string) (Media,
 		return m, ErrDenied
 	}
 	var viewOnce bool
-	err := s.db.QueryRowContext(ctx, `
+	err := s.r.QueryRowContext(ctx, `
 		SELECT media_type, media_url, media_key, file_sha256, file_enc_sha256,
 		       file_length, filename, media_path, view_once
 		FROM messages WHERE chat_jid = ? AND id = ? AND deleted = 0`, chatJID, messageID).
@@ -436,10 +657,28 @@ func (s *Store) GetMedia(ctx context.Context, chatJID, messageID string) (Media,
 	return m, err
 }
 
+// SetTranscript records a voice note's transcription on an existing non-deleted,
+// non-view-once message.
+func (s *Store) SetTranscript(ctx context.Context, chatJID, messageID, text string) error {
+	_, err := s.w.ExecContext(ctx,
+		`UPDATE messages SET transcript=? WHERE chat_jid=? AND id=? AND deleted=0 AND view_once=0`,
+		text, chatJID, messageID)
+	return err
+}
+
+// ClearMediaPath clears cached media_path references to path.
+func (s *Store) ClearMediaPath(ctx context.Context, path string) error {
+	if path == "" {
+		return nil
+	}
+	_, err := s.w.ExecContext(ctx, `UPDATE messages SET media_path='' WHERE media_path=?`, path)
+	return err
+}
+
 // SetMediaPath records where a downloaded attachment landed, so a second
 // request returns the existing file instead of downloading it again.
 func (s *Store) SetMediaPath(ctx context.Context, chatJID, messageID, path string) error {
-	res, err := s.db.ExecContext(ctx,
+	res, err := s.w.ExecContext(ctx,
 		`UPDATE messages SET media_path=? WHERE chat_jid=? AND id=? AND deleted=0 AND view_once=0`, path, chatJID, messageID)
 	if err != nil {
 		return err

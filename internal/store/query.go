@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -12,8 +13,11 @@ import (
 
 type MessageFilter struct {
 	ChatJID          string
+	SenderJID        string
+	MediaType        string
 	Since, Until     *time.Time
-	Limit            int
+	Limit, Offset    int
+	Sort             string
 	After            *Cursor // older history, ordered by message time
 	Newer            string  // incremental reads, ordered by local arrival
 	IncludeReactions bool
@@ -53,6 +57,14 @@ func (s *Store) predicate(f MessageFilter, h History) (string, []any) {
 		where = append(where, `EXISTS (SELECT 1 FROM reactions r WHERE r.chat_jid=m.chat_jid AND r.target_id=m.id AND r.emoji=?)`)
 		args = append(args, f.Reaction)
 	}
+	if f.SenderJID != "" {
+		where = append(where, `(m.sender_jid = ? OR m.sender_jid IN (SELECT peer FROM chat_peers WHERE jid = ?))`)
+		args = append(args, f.SenderJID, f.SenderJID)
+	}
+	if f.MediaType != "" {
+		where = append(where, `m.media_type = ?`)
+		args = append(args, f.MediaType)
+	}
 	return strings.Join(where, " AND "), args
 }
 
@@ -74,6 +86,9 @@ func (c checkpoint) encode() string {
 // ListMessages counts and reads the same snapshot. Historical pagination
 // uses a strict descending tuple, with chat and id breaking timestamp ties.
 func (s *Store) ListMessages(ctx context.Context, f MessageFilter) (MessagePage, error) {
+	if f.Newer != "" && (f.SenderJID != "" || f.MediaType != "") {
+		return MessagePage{}, fmt.Errorf("after checkpoint cannot be combined with sender or media_type filters")
+	}
 	h, err := s.History(ctx, f.ChatJID)
 	if err != nil {
 		return MessagePage{}, err
@@ -96,13 +111,20 @@ func (s *Store) ListMessages(ctx context.Context, f MessageFilter) (MessagePage,
 		args = append(args, cp.Arrival)
 		order = "m.rowid"
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return MessagePage{}, err
+
+	qer := s.r
+	var tx *sql.Tx
+	if s.r == s.rdb {
+		tx, err = s.rdb.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return MessagePage{}, err
+		}
+		defer tx.Rollback()
+		qer = tx
 	}
-	defer tx.Rollback()
+
 	var newest int64
-	err = tx.QueryRowContext(ctx, "SELECT count(*),coalesce(max(m.rowid),0) FROM messages m WHERE "+where, args...).Scan(&page.Total, &newest)
+	err = qer.QueryRowContext(ctx, "SELECT count(*),coalesce(max(m.rowid),0) FROM messages m WHERE "+where, args...).Scan(&page.Total, &newest)
 	if err != nil {
 		return MessagePage{}, err
 	}
@@ -112,8 +134,12 @@ func (s *Store) ListMessages(ctx context.Context, f MessageFilter) (MessagePage,
 	}
 	limit := clampLimit(f.Limit)
 	page.Pages = (page.Total + limit - 1) / limit
-	q := "SELECT " + messageColumns + " FROM messages m" + messageJoins + " WHERE " + where + " ORDER BY " + order + " LIMIT ?"
-	rows, err := tx.QueryContext(ctx, q, append(args, limit+1)...)
+	var joinArgs []any
+	joins := s.messageJoins(&joinArgs)
+	q := "SELECT " + messageColumns + " FROM messages m" + joins + " WHERE " + where + " ORDER BY " + order + " LIMIT ?"
+	queryArgs := append(joinArgs, args...)
+	queryArgs = append(queryArgs, limit+1)
+	rows, err := qer.QueryContext(ctx, q, queryArgs...)
 	if err != nil {
 		return MessagePage{}, err
 	}
@@ -121,8 +147,10 @@ func (s *Store) ListMessages(ctx context.Context, f MessageFilter) (MessagePage,
 	if err != nil {
 		return MessagePage{}, err
 	}
-	if err = tx.Commit(); err != nil {
-		return MessagePage{}, err
+	if tx != nil {
+		if err = tx.Commit(); err != nil {
+			return MessagePage{}, err
+		}
 	}
 	page.HasMore = len(msgs) > limit
 	page.Messages = msgs[:min(limit, len(msgs))]
@@ -132,7 +160,7 @@ func (s *Store) ListMessages(ctx context.Context, f MessageFilter) (MessagePage,
 		}
 		page.Checkpoint = cp.encode()
 	} else {
-		if f.After == nil && f.Since == nil && f.Until == nil {
+		if f.After == nil && f.Since == nil && f.Until == nil && f.SenderJID == "" && f.MediaType == "" {
 			cp.Arrival = newest
 			page.Checkpoint = cp.encode()
 		}
@@ -176,14 +204,20 @@ func (s *Store) SearchFiltered(ctx context.Context, query string, f MessageFilte
     FROM messages_fts JOIN messages m ON m.rowid=messages_fts.rowid`
 		where += " AND messages_fts MATCH ?"
 		args = append(args, match)
-		order = "bm25(messages_fts)," + order
-	} else if f.Reaction != "" {
+		if f.Sort != "recent" {
+			order = "bm25(messages_fts)," + order
+		}
+	} else if f.Reaction != "" || f.SenderJID != "" || f.MediaType != "" {
 		q += " FROM messages m"
 	} else {
 		return page, nil
 	}
 	limit := clampLimit(f.Limit)
-	rows, err := s.db.QueryContext(ctx, q+messageJoins+" WHERE "+where+" ORDER BY "+order+" LIMIT ?", append(args, limit+1)...)
+	var joinArgs []any
+	joins := s.messageJoins(&joinArgs)
+	queryArgs := append(joinArgs, args...)
+	queryArgs = append(queryArgs, limit+1, max(f.Offset, 0))
+	rows, err := s.r.QueryContext(ctx, q+joins+" WHERE "+where+" ORDER BY "+order+" LIMIT ? OFFSET ?", queryArgs...)
 	if err != nil {
 		return MessagePage{}, err
 	}

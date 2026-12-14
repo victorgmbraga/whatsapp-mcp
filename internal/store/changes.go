@@ -51,7 +51,7 @@ func (s *Store) ApplyEdit(ctx context.Context, e Edit) error {
 	if at <= 0 {
 		at = 1 // edited_at > 0 is what marks a row edited
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.w.ExecContext(ctx, `
 		INSERT INTO messages (id, chat_jid, sender_jid, content, timestamp, is_from_me, msg_type, edited_at, mentions, pending_edit)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
 		ON CONFLICT(chat_jid, id) DO UPDATE SET
@@ -79,17 +79,17 @@ func (s *Store) ApplyEdit(ctx context.Context, e Edit) error {
 // through history sync cannot bring it back.
 func (s *Store) MarkDeleted(ctx context.Context, chatJID, id string, at time.Time) (string, error) {
 	var mediaPath string
-	err := s.db.QueryRowContext(ctx,
+	err := s.w.QueryRowContext(ctx,
 		`SELECT media_path FROM messages WHERE chat_jid = ? AND id = ?`, chatJID, id).Scan(&mediaPath)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", err
 	}
 
-	_, err = s.db.ExecContext(ctx, `
+	_, err = s.w.ExecContext(ctx, `
 		INSERT INTO messages (id, chat_jid, timestamp, deleted)
 		VALUES (?, ?, ?, 1)
 		ON CONFLICT(chat_jid, id) DO UPDATE SET
-			deleted = 1, pending_edit = 0, content = '', transcript = '', quoted_id = '', mentions = '', poll_options = '',
+			deleted = 1, pending_edit = 0, content = '', transcript = '', quoted_id = '', quoted_text = '', mentions = '', poll_options = '',
 			media_type = '', filename = '', media_url = '', media_key = NULL,
 			file_sha256 = NULL, file_enc_sha256 = NULL, file_length = 0, media_path = ''`,
 		id, chatJID, at.Unix())
@@ -123,7 +123,7 @@ type StoredReaction struct {
 // reaction redelivered by history sync cannot come back. The newest by
 // WhatsApp's own time wins, whatever order they arrive in.
 func (s *Store) SetReaction(ctx context.Context, r StoredReaction) error {
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.w.ExecContext(ctx, `
 		INSERT INTO reactions (chat_jid, target_id, sender_jid, is_from_me, emoji, sent_at_ms)
 		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(chat_jid, target_id, sender_jid) DO UPDATE SET
@@ -151,11 +151,15 @@ func (s *Store) attachReactions(ctx context.Context, msgs []Message) error {
 		args = append(args, m.ChatJID, m.ID)
 	}
 
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.r.QueryContext(ctx, `
 		SELECT r.chat_jid, r.target_id, r.emoji, r.sender_jid, r.is_from_me,
-		       COALESCE(NULLIF(ct.full_name, ''), NULLIF(ct.business_name, ''), NULLIF(ct.push_name, ''), '')
+		       COALESCE(NULLIF(ct.full_name, ''), NULLIF(cp_ct.full_name, ''),
+		                NULLIF(ct.business_name, ''), NULLIF(cp_ct.business_name, ''),
+		                NULLIF(ct.push_name, ''), NULLIF(cp_ct.push_name, ''), '')
 		FROM reactions r
 		LEFT JOIN contacts ct ON ct.jid = r.sender_jid
+		LEFT JOIN chat_peers cp ON cp.jid = r.sender_jid
+		LEFT JOIN contacts cp_ct ON cp_ct.jid = cp.peer
 		WHERE r.emoji <> '' AND (r.chat_jid, r.target_id) IN (VALUES `+strings.Join(pairs, ", ")+`)
 		ORDER BY r.sent_at_ms`, args...)
 	if err != nil {

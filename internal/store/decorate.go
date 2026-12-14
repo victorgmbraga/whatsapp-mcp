@@ -60,7 +60,7 @@ func (s *Store) SetPollVote(ctx context.Context, v PollVote) error {
 	for _, h := range v.Options {
 		hashes = append(hashes, hex.EncodeToString(h))
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.w.ExecContext(ctx, `
 		INSERT INTO poll_votes (chat_jid, poll_id, voter_jid, is_from_me, options, sent_at_ms)
 		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(chat_jid, poll_id, voter_jid) DO UPDATE SET
@@ -79,7 +79,7 @@ func (s *Store) AddPollOption(ctx context.Context, chatJID, pollID, name string)
 	if strings.TrimSpace(name) == "" {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.w.ExecContext(ctx, `
 		UPDATE messages SET poll_options = json_insert(poll_options, '$[#]', ?)
 		WHERE chat_jid = ? AND id = ? AND deleted = 0 AND json_valid(poll_options)
 		  AND NOT EXISTS (SELECT 1 FROM json_each(messages.poll_options) WHERE value = ?)`,
@@ -142,13 +142,19 @@ func (s *Store) ContactNames(ctx context.Context, jids []string) (map[string]str
 	if len(jids) == 0 {
 		return names, nil
 	}
-	args := make([]any, len(jids))
-	for i, j := range jids {
-		args[i] = j
+	data, err := json.Marshal(jids)
+	if err != nil {
+		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT jid, COALESCE(NULLIF(full_name, ''), NULLIF(business_name, ''), NULLIF(push_name, ''), '')
-		FROM contacts WHERE jid IN (?`+strings.Repeat(", ?", len(jids)-1)+`)`, args...)
+	rows, err := s.r.QueryContext(ctx, `
+		SELECT j.value,
+		       COALESCE(NULLIF(ct.full_name, ''), NULLIF(cp_ct.full_name, ''),
+		                NULLIF(ct.business_name, ''), NULLIF(cp_ct.business_name, ''),
+		                NULLIF(ct.push_name, ''), NULLIF(cp_ct.push_name, ''), '')
+		FROM json_each(?) j
+		LEFT JOIN contacts ct ON ct.jid = j.value
+		LEFT JOIN chat_peers cp ON cp.jid = j.value
+		LEFT JOIN contacts cp_ct ON cp_ct.jid = cp.peer`, string(data))
 	if err != nil {
 		return nil, err
 	}
@@ -234,11 +240,15 @@ func (s *Store) attachPolls(ctx context.Context, msgs []Message) error {
 		return nil
 	}
 
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.r.QueryContext(ctx, `
 		SELECT v.chat_jid, v.poll_id, v.options, v.voter_jid, v.is_from_me,
-		       COALESCE(NULLIF(ct.full_name, ''), NULLIF(ct.business_name, ''), NULLIF(ct.push_name, ''), '')
+		       COALESCE(NULLIF(ct.full_name, ''), NULLIF(cp_ct.full_name, ''),
+		                NULLIF(ct.business_name, ''), NULLIF(cp_ct.business_name, ''),
+		                NULLIF(ct.push_name, ''), NULLIF(cp_ct.push_name, ''), '')
 		FROM poll_votes v
 		LEFT JOIN contacts ct ON ct.jid = v.voter_jid
+		LEFT JOIN chat_peers cp ON cp.jid = v.voter_jid
+		LEFT JOIN contacts cp_ct ON cp_ct.jid = cp.peer
 		WHERE v.options <> '' AND (v.chat_jid, v.poll_id) IN (VALUES `+strings.Join(pairs, ", ")+`)
 		ORDER BY v.sent_at_ms`, args...)
 	if err != nil {
