@@ -680,3 +680,232 @@ func TestMigrateOldFTSDatabase(t *testing.T) {
 		t.Fatalf("expected legacy filename indexed after rebuild: %+v %v", hits, err)
 	}
 }
+
+func TestPhraseSearchAndFromMeFilters(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	base := time.Unix(1_700_000_000, 0)
+
+	m1 := msg("1", chat, "preciso da nota fiscal hoje", base)
+	m1.IsFromMe = true
+	m2 := msg("2", chat, "nota sobre revisão fiscal amanhã", base.Add(time.Minute))
+	m2.IsFromMe = false
+	m3 := msg("3", chat, "outra nota fiscalizada", base.Add(2*time.Minute))
+	m3.IsFromMe = true
+	seed(t, s, m1, m2, m3)
+
+	// Exact phrase matches adjacent words only, not separated words.
+	phraseHits, _, err := s.Search(ctx, `"nota fiscal"`, chat, 10)
+	if err != nil || len(phraseHits) != 1 || phraseHits[0].ID != "1" {
+		t.Fatalf("exact phrase search: got %+v err=%v", phraseHits, err)
+	}
+	// Phrase with trailing prefix wildcard matches "nota fiscal" and "nota fiscalizada".
+	prefixPhrase, _, err := s.Search(ctx, `"nota fisc"*`, chat, 10)
+	if err != nil || len(prefixPhrase) != 2 {
+		t.Fatalf("prefix phrase search: got %+v err=%v", prefixPhrase, err)
+	}
+	// Unclosed quote falls back safely without FTS error.
+	if _, _, err := s.Search(ctx, `"unclosed phrase`, chat, 10); err != nil {
+		t.Fatalf("unclosed quote errored: %v", err)
+	}
+
+	// from_me alone works in SearchFiltered and ListMessages.
+	tr := true
+	fa := false
+	sentSearch, err := s.SearchFiltered(ctx, "", MessageFilter{ChatJID: chat, FromMe: &tr})
+	if err != nil || len(sentSearch.Messages) != 2 {
+		t.Fatalf("SearchFiltered from_me=true: %+v %v", sentSearch, err)
+	}
+	recvList, err := s.ListMessages(ctx, MessageFilter{ChatJID: chat, FromMe: &fa})
+	if err != nil || recvList.Total != 1 || recvList.Messages[0].ID != "2" || recvList.Checkpoint != "" {
+		t.Fatalf("ListMessages from_me=false: %+v %v", recvList, err)
+	}
+	unfiltered, err := s.ListMessages(ctx, MessageFilter{ChatJID: chat})
+	if err != nil || unfiltered.Checkpoint == "" {
+		t.Fatalf("expected checkpoint: %+v %v", unfiltered, err)
+	}
+	if _, err := s.ListMessages(ctx, MessageFilter{ChatJID: chat, Newer: unfiltered.Checkpoint, FromMe: &tr}); err == nil {
+		t.Fatal("expected error combining Newer with FromMe")
+	}
+}
+
+func TestListMessagesAroundAnchorAndEdges(t *testing.T) {
+	const pn, lid = "5511000000001@s.whatsapp.net", "1000001@lid"
+	s := newTestStore(t)
+	ctx := t.Context()
+	base := time.Unix(1_700_000_000, 0)
+	_ = s.ObserveLink(ctx, pn, lid)
+
+	// 7 messages across linked PN and LID addresses.
+	for i := range 7 {
+		target := pn
+		if i%2 == 1 {
+			target = lid
+		}
+		seed(t, s, msg(string(rune('A'+i)), target, "msg", base.Add(time.Duration(i)*time.Minute)))
+	}
+
+	// Middle anchor D (index 3), limit 5 -> F, E, D, C, B (newest first), has_more=true (A remains).
+	mid, err := s.ListMessages(ctx, MessageFilter{ChatJID: pn, AroundMessageID: "D", Limit: 5})
+	if err != nil {
+		t.Fatalf("around middle: %v", err)
+	}
+	gotIDs := make([]string, len(mid.Messages))
+	for i, m := range mid.Messages {
+		gotIDs[i] = m.ID
+	}
+	if strings.Join(gotIDs, ",") != "F,E,D,C,B" || !mid.HasMore || mid.Next == nil || mid.Total != 7 {
+		t.Fatalf("around middle unexpected: ids=%v hasMore=%v next=%v total=%d", gotIDs, mid.HasMore, mid.Next, mid.Total)
+	}
+
+	// Continue backwards from Next cursor -> should yield A.
+	rest, err := s.ListMessages(ctx, MessageFilter{ChatJID: pn, After: mid.Next, Limit: 5})
+	if err != nil || len(rest.Messages) != 1 || rest.Messages[0].ID != "A" || rest.HasMore {
+		t.Fatalf("paging after around cursor: %+v %v", rest, err)
+	}
+
+	// Oldest anchor A (index 0), limit 3 -> C, B, A (redistributes budget to newer), has_more=false.
+	oldest, err := s.ListMessages(ctx, MessageFilter{ChatJID: lid, AroundMessageID: "A", Limit: 3})
+	if err != nil {
+		t.Fatalf("around oldest: %v", err)
+	}
+	gotIDs = make([]string, len(oldest.Messages))
+	for i, m := range oldest.Messages {
+		gotIDs[i] = m.ID
+	}
+	if strings.Join(gotIDs, ",") != "C,B,A" || oldest.HasMore {
+		t.Fatalf("around oldest unexpected: ids=%v hasMore=%v", gotIDs, oldest.HasMore)
+	}
+
+	// Newest anchor G (index 6), limit 3 -> G, F, E (redistributes budget to older), has_more=true.
+	newest, err := s.ListMessages(ctx, MessageFilter{ChatJID: pn, AroundMessageID: "G", Limit: 3})
+	if err != nil {
+		t.Fatalf("around newest: %v", err)
+	}
+	gotIDs = make([]string, len(newest.Messages))
+	for i, m := range newest.Messages {
+		gotIDs[i] = m.ID
+	}
+	if strings.Join(gotIDs, ",") != "G,F,E" || !newest.HasMore {
+		t.Fatalf("around newest unexpected: ids=%v hasMore=%v", gotIDs, newest.HasMore)
+	}
+
+	// Missing anchor or invalid filter combinations error cleanly.
+	if _, err := s.ListMessages(ctx, MessageFilter{ChatJID: pn, AroundMessageID: "MISSING"}); err == nil {
+		t.Fatal("expected error for missing anchor")
+	}
+	if _, err := s.ListMessages(ctx, MessageFilter{AroundMessageID: "D"}); err == nil {
+		t.Fatal("expected error without chat_jid")
+	}
+	if _, err := s.ListMessages(ctx, MessageFilter{ChatJID: pn, AroundMessageID: "D", Since: &base}); err == nil {
+		t.Fatal("expected error combining around_message_id with since")
+	}
+}
+
+func TestCrossAddressGetMediaEditMentionsCountsContactsAndPendingSTT(t *testing.T) {
+	const pn, lid = "5511999900001@s.whatsapp.net", "9990001@lid"
+	const grp = "120363888@g.us"
+	s := newTestStore(t)
+	ctx := t.Context()
+	now := time.Unix(1_700_000_000, 0)
+
+	_ = s.ObserveLink(ctx, pn, lid)
+	_ = s.UpsertChat(ctx, Chat{JID: pn, LastSeen: now})
+	_ = s.UpsertChat(ctx, Chat{JID: lid, LastSeen: now.Add(time.Second)})
+	_ = s.UpsertChat(ctx, Chat{JID: grp, Name: "Team", IsGroup: true, LastSeen: now})
+	_ = s.UpsertContact(ctx, Contact{JID: pn, FullName: "Ana Silva"})
+	_ = s.UpsertContact(ctx, Contact{JID: "5511999900002@s.whatsapp.net", FullName: "Bruno Costa"})
+	_ = s.UpsertContact(ctx, Contact{JID: "5511999900003@s.whatsapp.net", FullName: "Carla Dias"})
+
+	// Counts deduplicates verified PN/LID chat pairs (pn+lid = 1, grp = 1 -> 2 total).
+	chatsCount, _, err := s.Counts(ctx)
+	if err != nil || chatsCount != 2 {
+		t.Fatalf("expected 2 deduplicated chats, got %d (%v)", chatsCount, err)
+	}
+
+	// SearchContactsPage supports offset paging.
+	page1, more1, err := s.SearchContactsPage(ctx, "", 2, 0)
+	if err != nil || len(page1) != 2 || !more1 {
+		t.Fatalf("contacts page 1: %+v more=%v err=%v", page1, more1, err)
+	}
+	page2, more2, err := s.SearchContactsPage(ctx, "", 2, 2)
+	if err != nil || len(page2) != 1 || more2 || page2[0].FullName != "Carla Dias" {
+		t.Fatalf("contacts page 2: %+v more=%v err=%v", page2, more2, err)
+	}
+
+	// GetMedia falls back across verified PN/LID and respects allowlist.
+	doc := msg("DOC1", pn, "[document]", now)
+	doc.MsgType, doc.MediaType, doc.MediaURL = "document", "document", "/v/doc1"
+	seed(t, s, doc)
+
+	gotMedia, err := s.GetMedia(ctx, lid, "DOC1")
+	if err != nil || gotMedia.ChatJID != pn || gotMedia.MediaURL != "/v/doc1" {
+		t.Fatalf("cross-address GetMedia: %+v %v", gotMedia, err)
+	}
+	if _, err := s.Scope([]string{lid}).GetMedia(ctx, lid, "DOC1"); err == nil {
+		t.Fatal("scoped GetMedia leaked media from disallowed linked address")
+	}
+
+	// Group edit from LID matches original sent by linked PN without AltSenderJID.
+	orig := msg("GE1", grp, "hello @9990001", now)
+	orig.SenderJID = pn
+	orig.MentionJIDs = []string{lid}
+	reply := msg("GE2", grp, "agreed", now.Add(time.Second))
+	reply.QuotedID = "GE1"
+	seed(t, s, orig, reply)
+
+	if err := s.ApplyEdit(ctx, Edit{
+		ChatJID: grp, ID: "GE1", SenderJID: lid,
+		Content: "edited @9990001", MsgType: "text",
+		Mentions: []string{lid}, At: now.Add(2 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	msgs := list(t, s, MessageFilter{ChatJID: grp}).Messages
+	byID := map[string]Message{}
+	for _, m := range msgs {
+		byID[m.ID] = m
+	}
+	if byID["GE1"].Content != "edited @Ana Silva" || !byID["GE1"].Edited {
+		t.Fatalf("group cross-address edit failed: %+v", byID["GE1"])
+	}
+	if byID["GE2"].QuotedText != "edited @Ana Silva" {
+		t.Fatalf("quoted_text mention was not resolved: %q", byID["GE2"].QuotedText)
+	}
+
+	// Pending transcription lifecycle: mark -> list -> clear / set transcript / delete.
+	ptt1 := msg("PTT1", pn, "[voice note]", now.Add(3*time.Second))
+	ptt1.MsgType, ptt1.MediaType, ptt1.MediaURL = "audio", "audio", "/v/ptt1"
+	ptt2 := msg("PTT2", pn, "[voice note]", now.Add(4*time.Second))
+	ptt2.MsgType, ptt2.MediaType, ptt2.MediaURL = "audio", "audio", "/v/ptt2"
+	seed(t, s, ptt1, ptt2)
+
+	if err := s.MarkTranscriptionPending(ctx, pn, "PTT1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkTranscriptionPending(ctx, pn, "PTT2"); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := s.PendingTranscriptions(ctx, 10)
+	if err != nil || len(pending) != 2 || pending[0].MessageID != "PTT2" || pending[1].MessageID != "PTT1" {
+		t.Fatalf("PendingTranscriptions: %+v %v", pending, err)
+	}
+	if err := s.SetTranscript(ctx, pn, "PTT2", "done"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClearTranscriptionPending(ctx, pn, "PTT1"); err != nil {
+		t.Fatal(err)
+	}
+	pending, err = s.PendingTranscriptions(ctx, 10)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("expected 0 pending after SetTranscript+Clear, got %+v %v", pending, err)
+	}
+
+	// Partial indexes exist.
+	for _, idx := range []string{"idx_messages_media_path", "idx_messages_media_type", "idx_messages_stt_pending"} {
+		var name string
+		if err := s.db.QueryRow(`SELECT name FROM sqlite_master WHERE type='index' AND name=?`, idx).Scan(&name); err != nil {
+			t.Errorf("missing expected index %s: %v", idx, err)
+		}
+	}
+}

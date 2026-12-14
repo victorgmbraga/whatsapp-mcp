@@ -50,8 +50,8 @@ func (s *Store) Chats(ctx context.Context, query, jid string, limit, offset int)
 	}
 	q += " GROUP BY canonical,linked"
 	if query != "" {
-		like := likePattern(query)
-		q += ` HAVING max(fold(name) LIKE fold(?) ESCAPE '\' OR fold(full_name) LIKE fold(?) ESCAPE '\' OR fold(p_full_name) LIKE fold(?) ESCAPE '\' OR fold(push_name) LIKE fold(?) ESCAPE '\' OR fold(p_push_name) LIKE fold(?) ESCAPE '\' OR fold(business_name) LIKE fold(?) ESCAPE '\' OR fold(p_business_name) LIKE fold(?) ESCAPE '\' OR fold(canonical) LIKE fold(?) ESCAPE '\' OR fold(linked) LIKE fold(?) ESCAPE '\')`
+		like := likePattern(foldText(query))
+		q += ` HAVING max(fold(name) LIKE ? ESCAPE '\' OR fold(full_name) LIKE ? ESCAPE '\' OR fold(p_full_name) LIKE ? ESCAPE '\' OR fold(push_name) LIKE ? ESCAPE '\' OR fold(p_push_name) LIKE ? ESCAPE '\' OR fold(business_name) LIKE ? ESCAPE '\' OR fold(p_business_name) LIKE ? ESCAPE '\' OR fold(canonical) LIKE ? ESCAPE '\' OR fold(linked) LIKE ? ESCAPE '\')`
 		args = append(args, like, like, like, like, like, like, like, like, like)
 	}
 	limit = clampLimit(limit)

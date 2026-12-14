@@ -95,14 +95,19 @@ CREATE TABLE IF NOT EXISTS messages (
 	-- A poll's options, as a JSON array of names. Votes name an option by a
 	-- hash of its name, so reading them needs the names.
 	poll_options    TEXT    NOT NULL DEFAULT '',
+	-- 1 when a PTT voice note is queued for transcription and has not yet
+	-- completed or permanently failed, so restarts can resume it.
+	stt_pending     INTEGER NOT NULL DEFAULT 0,
 
 	PRIMARY KEY (chat_jid, id)
 );
 
 -- chat_jid leads the primary key so one chat's messages sit together on disk.
-CREATE INDEX IF NOT EXISTS idx_messages_chat_time ON messages(chat_jid, timestamp DESC);
-CREATE INDEX IF NOT EXISTS idx_messages_time      ON messages(timestamp DESC);
-CREATE INDEX IF NOT EXISTS idx_messages_sender    ON messages(sender_jid, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_chat_time  ON messages(chat_jid, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_time       ON messages(timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_sender     ON messages(sender_jid, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_media_path ON messages(media_path) WHERE media_path <> '';
+CREATE INDEX IF NOT EXISTS idx_messages_media_type ON messages(media_type, timestamp DESC) WHERE media_type <> '';
 
 -- One row per person per message reacted to. An empty emoji is a reaction
 -- taken back, kept so an older one redelivered by history sync cannot return.
@@ -166,8 +171,11 @@ WHEN old.content <> new.content OR old.transcript <> new.transcript OR old.filen
 END;
 `
 
-// Created after migrate adds the columns referenced by the trigger.
+// Created after migrate adds the columns referenced by the trigger and indexes.
 const reconcileSchema = `
+CREATE INDEX IF NOT EXISTS idx_messages_stt_pending ON messages(timestamp DESC)
+ WHERE stt_pending = 1;
+
 -- History may deliver a change before the original, under the peer's
 -- other address. Move only placeholders, never an existing original.
 -- This runs in the same statement as the upsert, before it checks the key.
