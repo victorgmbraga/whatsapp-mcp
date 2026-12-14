@@ -30,3 +30,24 @@ func TestMediaFileNameCannotEscapeTheFolder(t *testing.T) {
 		t.Errorf("a sender-chosen name must not carry a path, got %q", got)
 	}
 }
+
+func TestMediaFileNameBoundsLengthAndStripsControlChars(t *testing.T) {
+	longName := strings.Repeat("á", 180) + ".pdf"
+	got := mediaFileName("MSG1", longName, "document")
+	if len(got) > maxMediaNameBytes {
+		t.Fatalf("filename exceeded %d bytes: len=%d (%q)", maxMediaNameBytes, len(got), got)
+	}
+	if !strings.HasPrefix(got, "MSG1_") || !strings.HasSuffix(got, ".pdf") {
+		t.Errorf("expected prefix MSG1_ and suffix .pdf, got %q", got)
+	}
+
+	ctrl := mediaFileName("MSG2", "bad\x00name\r\n.txt", "document")
+	if strings.ContainsAny(ctrl, "\x00\r\n") {
+		t.Errorf("control characters remained in filename: %q", ctrl)
+	}
+
+	dotDownload := mediaFileName(".download-abc", "", "image")
+	if strings.HasPrefix(dotDownload, ".download-") {
+		t.Errorf("cached filename must not start with .download-: %q", dotDownload)
+	}
+}

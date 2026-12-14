@@ -13,8 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/proto/waSyncAction"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	waStore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
@@ -801,5 +804,345 @@ func TestSyncGroupsAndDisconnectWaitsForHistorySync(t *testing.T) {
 	case <-disconnected:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Disconnect did not finish after syncWG.Done()")
+	}
+}
+
+func TestNewEnvelopesControlMessagesRichContentAndHistoryStubs(t *testing.T) {
+	c := testClient(t)
+	ctx := t.Context()
+
+	// New envelopes unwrapped identically to whatsmeow's UnwrapRaw.
+	for name, m := range map[string]*waE2E.Message{
+		"groupMentioned": {GroupMentionedMessage: &waE2E.FutureProofMessage{Message: text("hello @group")}},
+		"spoiler":        {SpoilerMessage: &waE2E.FutureProofMessage{Message: text("secret ending")}},
+		"botForwarded":   {BotForwardedMessage: &waE2E.FutureProofMessage{Message: text("bot forward")}},
+		"audioSticker":   {AudioStickerMessage: &waE2E.FutureProofMessage{Message: &waE2E.Message{StickerMessage: &waE2E.StickerMessage{}}}},
+		"limitSharing":   {LimitSharingMessage: &waE2E.FutureProofMessage{Message: text("limited")}},
+	} {
+		inner, _ := peel(m)
+		got := ExtractText(inner)
+		if strings.HasPrefix(got, "[") && name != "audioSticker" {
+			t.Errorf("%s was not unwrapped: %q", name, got)
+		}
+		if name == "audioSticker" && got != "[sticker]" {
+			t.Errorf("audioSticker got %q, want [sticker]", got)
+		}
+	}
+
+	// Control messages are ignored rather than stored as placeholder rows.
+	for name, m := range map[string]*waE2E.Message{
+		"pin":            {PinInChatMessage: &waE2E.PinInChatMessage{Key: key("A1")}},
+		"keep":           {KeepInChatMessage: &waE2E.KeepInChatMessage{Key: key("A1")}},
+		"historyNotice":  {MessageHistoryNotice: &waE2E.MessageHistoryNotice{}},
+		"placeholder":    {PlaceholderMessage: &waE2E.PlaceholderMessage{}},
+		"stickerSyncRmr": {StickerSyncRmrMessage: &waE2E.StickerSyncRMRMessage{}},
+	} {
+		if got := c.record(ctx, info(name, ana, t0), m, false); got != ignored {
+			t.Errorf("control message %s returned outcome %d, want ignored", name, got)
+		}
+	}
+
+	// CommentMessage unwraps body and links target as QuotedID; Product & Order format details.
+	c.record(ctx, info("PARENT", ana, t0), text("Announcement"), false)
+	c.record(ctx, info("CMT1", bo, t0.Add(time.Second)), &waE2E.Message{CommentMessage: &waE2E.CommentMessage{
+		TargetMessageKey: key("PARENT"),
+		Message:          text("Great news!"),
+	}}, false)
+	c.record(ctx, info("PROD1", ana, t0.Add(2*time.Second)), &waE2E.Message{ProductMessage: &waE2E.ProductMessage{
+		Product: &waE2E.ProductMessage_ProductSnapshot{
+			Title:           proto.String("Coffee Beans"),
+			Description:     proto.String("Single origin"),
+			CurrencyCode:    proto.String("BRL"),
+			PriceAmount1000: proto.Int64(49900),
+		},
+	}}, false)
+	c.record(ctx, info("ORD1", ana, t0.Add(3*time.Second)), &waE2E.Message{OrderMessage: &waE2E.OrderMessage{
+		OrderTitle:        proto.String("Order #42"),
+		ItemCount:         proto.Int32(3),
+		TotalCurrencyCode: proto.String("BRL"),
+		TotalAmount1000:   proto.Int64(120500),
+		Message:           proto.String("Deliver after 6pm"),
+	}}, false)
+
+	byID := map[string]store.Message{}
+	for _, m := range read(t, c, false) {
+		byID[m.ID] = m
+	}
+	if m := byID["CMT1"]; m.Content != "Great news!" || m.QuotedID != "PARENT" || m.QuotedText != "Announcement" {
+		t.Fatalf("CommentMessage unexpected: %+v", m)
+	}
+	if m := byID["PROD1"]; !strings.Contains(m.Content, "Coffee Beans") || !strings.Contains(m.Content, "BRL 49.90") {
+		t.Fatalf("ProductMessage unexpected: %q", m.Content)
+	}
+	if m := byID["ORD1"]; !strings.Contains(m.Content, "Order #42") || !strings.Contains(m.Content, "3 items") || !strings.Contains(m.Content, "BRL 120.50") {
+		t.Fatalf("OrderMessage unexpected: %q", m.Content)
+	}
+
+	// History sync stubs (REVOKE, CIPHERTEXT, VIEWED_ONCE) and LastMsgTimestamp + DisplayName.
+	emptyChat := types.NewJID("5511888877777", types.DefaultUserServer)
+	c.onHistorySync(ctx, &events.HistorySync{Data: &waHistorySync.HistorySync{
+		Conversations: []*waHistorySync.Conversation{
+			{
+				ID:               proto.String(emptyChat.String()),
+				DisplayName:      proto.String("Fallback Display"),
+				LastMsgTimestamp: proto.Uint64(uint64(t0.Add(time.Hour).Unix())),
+			},
+			{
+				ID: proto.String(group.String()),
+				Messages: []*waHistorySync.HistorySyncMsg{
+					{Message: &waWeb.WebMessageInfo{
+						Key:              key("PARENT"),
+						MessageStubType:  waWeb.WebMessageInfo_REVOKE.Enum(),
+						MessageTimestamp: proto.Uint64(uint64(t0.Add(10 * time.Second).Unix())),
+					}},
+					{Message: &waWeb.WebMessageInfo{
+						Key:              key("CIPHER1"),
+						MessageStubType:  waWeb.WebMessageInfo_CIPHERTEXT.Enum(),
+						MessageTimestamp: proto.Uint64(uint64(t0.Add(11 * time.Second).Unix())),
+					}},
+					{Message: &waWeb.WebMessageInfo{
+						Key:              key("VOSTUB1"),
+						Participant:      proto.String(ana.String()),
+						MessageStubType:  waWeb.WebMessageInfo_VIEWED_ONCE.Enum(),
+						MessageTimestamp: proto.Uint64(uint64(t0.Add(12 * time.Second).Unix())),
+					}},
+				},
+			},
+		},
+	}})
+
+	chats, _, err := c.st.Chats(ctx, "", emptyChat.String(), 10, 0)
+	if err != nil || len(chats) != 1 || chats[0].Name != "Fallback Display" || chats[0].LastSeen.Unix() != t0.Add(time.Hour).Unix() {
+		t.Fatalf("empty history conv metadata unexpected: %+v %v", chats, err)
+	}
+	h, err := c.st.History(ctx, group.String())
+	if err != nil || h.Missing != 1 {
+		t.Fatalf("expected CIPHERTEXT stub to record 1 gap, got %+v %v", h, err)
+	}
+	after := map[string]store.Message{}
+	for _, m := range read(t, c, false) {
+		after[m.ID] = m
+	}
+	if _, stillThere := after["PARENT"]; stillThere {
+		t.Fatal("REVOKE stub did not delete PARENT")
+	}
+	if m := after["VOSTUB1"]; !m.ViewOnce || m.MsgType != "view_once" {
+		t.Fatalf("VIEWED_ONCE stub not stored as view_once: %+v", m)
+	}
+}
+
+func TestOwnPollVoteWithdrawnByLIDAndDeleteForMeAndContactLinks(t *testing.T) {
+	c := testClient(t)
+	ctx := t.Context()
+	ownLID := types.NewJID("55555", types.HiddenUserServer)
+	peerLID := types.NewJID("66666", types.HiddenUserServer)
+	c.wm = &whatsmeow.Client{Store: &waStore.Device{ID: &ana, LID: ownLID}}
+
+	// Contact event captures FirstName fallback and PN/LID link.
+	c.handleEvent(&events.Contact{
+		JID: peerLID,
+		Action: &waSyncAction.ContactAction{
+			FirstName: proto.String("Bo"),
+			PnJID:     proto.String(bo.String()),
+			LidJID:    proto.String(peerLID.String()),
+		},
+	})
+	if linked, err := c.st.LinkedChat(ctx, peerLID.String()); err != nil || linked != bo.String() {
+		t.Fatalf("events.Contact did not observe PN/LID link: %q %v", linked, err)
+	}
+	if contacts, _, err := c.st.SearchContacts(ctx, "Bo", 10); err != nil || len(contacts) != 1 || contacts[0].FullName != "Bo" {
+		t.Fatalf("events.Contact FirstName fallback failed: %+v %v", contacts, err)
+	}
+
+	// History poll vote recorded with own PN, then withdrawn live with own LID.
+	pollMsg := &waWeb.WebMessageInfo{
+		Key:              key("P_OWN"),
+		Message:          lunchPoll(),
+		MessageTimestamp: proto.Uint64(uint64(t0.Unix())),
+		Participant:      proto.String(bo.String()),
+		PollUpdates: []*waWeb.PollUpdate{{
+			PollUpdateMessageKey: &waCommon.MessageKey{ID: proto.String("V_HIST"), FromMe: proto.Bool(true)},
+			Vote:                 &waE2E.PollVoteMessage{SelectedOptions: [][]byte{hashOf("Pizza")}},
+			SenderTimestampMS:    proto.Int64(t0.Add(time.Second).UnixMilli()),
+		}},
+	}
+	c.onHistorySync(ctx, &events.HistorySync{Data: &waHistorySync.HistorySync{
+		Conversations: []*waHistorySync.Conversation{{
+			ID:       proto.String(group.String()),
+			Messages: []*waHistorySync.HistorySyncMsg{{Message: pollMsg}},
+		}},
+	}})
+	votes(c, map[string][]string{"V_WITHDRAW": {}})
+	in := info("V_WITHDRAW", ownLID, t0.Add(2*time.Second))
+	in.IsFromMe = true
+	c.onMessage(ctx, &events.Message{Info: in, Message: vote("P_OWN", t0.Add(2*time.Second))})
+	got := read(t, c, false)
+	if len(got) != 1 || got[0].Poll == nil || got[0].Poll.Options[0].Votes != 0 {
+		t.Fatalf("own poll vote not withdrawn across LID: %+v", got)
+	}
+
+	// DeleteForMe removes message and its cached attachment across linked addresses.
+	c.record(ctx, types.MessageInfo{MessageSource: types.MessageSource{Chat: bo, Sender: bo}, ID: "DELME", Timestamp: t0}, text("delete me"), false)
+	c.handleEvent(&events.DeleteForMe{ChatJID: peerLID, MessageID: "DELME", Timestamp: t0.Add(time.Minute)})
+	if p, err := c.st.ListMessages(ctx, store.MessageFilter{ChatJID: bo.String()}); err != nil || p.Total != 0 {
+		t.Fatalf("DeleteForMe did not delete message: %+v %v", p, err)
+	}
+}
+
+func TestConnectFailureKeepAliveOfflineSyncPendingSTTAndMediaSingleflight(t *testing.T) {
+	c := testClient(t)
+	ctx := t.Context()
+
+	// OfflineSyncPreview / Completed and monotonic syncProgress.
+	c.handleEvent(&events.OfflineSyncPreview{Messages: 5})
+	if !c.Status().Syncing {
+		t.Fatal("expected Syncing=true during OfflineSyncPreview")
+	}
+	c.handleEvent(&events.OfflineSyncCompleted{})
+	if c.Status().Syncing {
+		t.Fatal("expected Syncing=false after OfflineSyncCompleted")
+	}
+	c.setSyncing(true, 70)
+	c.setSyncing(true, 40)
+	if got := c.Status().SyncProgress; got != 70 {
+		t.Fatalf("syncProgress regressed from 70 to %d", got)
+	}
+	c.setSyncing(false, 0)
+	c.setSyncing(false, 0)
+
+	// ConnectFailure & ManualLoginReconnect populate DisconnectReason.
+	c.handleEvent(&events.ConnectFailure{Reason: events.ConnectFailureGeneric, Message: "banned"})
+	if got := c.Status(); got.Connected || !strings.HasPrefix(got.DisconnectReason, "connect_failure") {
+		t.Fatalf("ConnectFailure status unexpected: %+v", got)
+	}
+	c.handleEvent(&events.ManualLoginReconnect{})
+	if got := c.Status(); got.Connected || got.DisconnectReason != "manual_login_reconnect" {
+		t.Fatalf("ManualLoginReconnect status unexpected: %+v", got)
+	}
+
+	// KeepAliveTimeout triggers forceReconnect on 3rd consecutive timeout.
+	reconnected := make(chan struct{}, 2)
+	c.forceReconnect = func() { reconnected <- struct{}{} }
+	c.handleEvent(&events.KeepAliveTimeout{ErrorCount: 1, LastSuccess: t0})
+	c.handleEvent(&events.KeepAliveTimeout{ErrorCount: 2, LastSuccess: t0})
+	select {
+	case <-reconnected:
+		t.Fatal("forceReconnect triggered too early")
+	default:
+	}
+	c.handleEvent(&events.KeepAliveTimeout{ErrorCount: 3, LastSuccess: t0})
+	select {
+	case <-reconnected:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected forceReconnect after 3 keepalive timeouts")
+	}
+	c.handleEvent(&events.KeepAliveRestored{})
+
+	// Pending transcription recovery + TranscriptionError status visibility.
+	c.sttRetryBase = 5 * time.Millisecond
+	var sttDone atomic.Bool
+	c.stt = &stubSTT{
+		name: "groq/whisper-large-v3-turbo",
+		fn: func(context.Context, []byte, string) (string, error) {
+			if !sttDone.Swap(true) {
+				return "", errors.New("groq rejected the API key (401)")
+			}
+			return "recovered voice note", nil
+		},
+	}
+	c.downloadPendingAudio = func(context.Context, *mediaDownloadable) ([]byte, error) {
+		return []byte("opus"), nil
+	}
+	c.startTranscriptionWorkers()
+	defer c.Disconnect()
+
+	// Seed two pending voice notes directly in store (simulating restart).
+	for i, id := range []string{"P1", "P2"} {
+		m := store.StoredMessage{
+			Message: store.Message{
+				ID: id, ChatJID: group.String(), Content: "[voice note]",
+				Timestamp: t0.Add(time.Duration(i) * time.Second), MsgType: "audio", MediaType: "audio",
+			},
+			MediaURL: "/v/" + id, MediaKey: []byte{1},
+		}
+		if err := c.st.UpsertMessage(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.st.MarkTranscriptionPending(ctx, group.String(), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Trigger first failure synchronously to assert Status().TranscriptionError.
+	c.transcribeJob(ctx, voiceJob{chatJID: group.String(), msgID: "P1", media: &mediaDownloadable{directPath: "/v/P1", mediaType: whatsmeow.MediaAudio}})
+	if got := c.Status().TranscriptionError; !strings.Contains(got, "401") {
+		t.Fatalf("expected TranscriptionError with 401, got %q", got)
+	}
+	// Enqueue remaining pending (P2) via recovery path -> clears TranscriptionError on success.
+	c.enqueuePendingTranscriptions(ctx)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if hits, _, _ := c.st.Search(ctx, "recovered", group.String(), 10); len(hits) == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if hits, _, err := c.st.Search(ctx, "recovered", group.String(), 10); err != nil || len(hits) != 1 || hits[0].ID != "P2" {
+		t.Fatalf("pending transcription was not recovered: %+v %v", hits, err)
+	}
+	if got := c.Status().TranscriptionError; got != "" {
+		t.Fatalf("expected TranscriptionError cleared after success, got %q", got)
+	}
+
+	// DownloadMedia singleflight + expired 410 classification.
+	c.record(ctx, info("SF1", ana, t0.Add(time.Minute)), &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+		DirectPath: proto.String("/v/sf1"), MediaKey: []byte{1}, FileLength: proto.Uint64(5),
+	}}, false)
+	c.record(ctx, info("EXP1", ana, t0.Add(2*time.Minute)), &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+		DirectPath: proto.String("/v/exp1"), MediaKey: []byte{1},
+	}}, false)
+
+	var dlCalls atomic.Int32
+	gate := make(chan struct{})
+	started := make(chan struct{}, 2)
+	c.downloadFile = func(_ context.Context, m *mediaDownloadable, f *os.File) error {
+		if m.directPath == "/v/exp1" {
+			return whatsmeow.ErrMediaDownloadFailedWith410
+		}
+		dlCalls.Add(1)
+		started <- struct{}{}
+		<-gate
+		_, err := f.Write([]byte("hello"))
+		return err
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	paths := make(chan string, 2)
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			att, err := c.DownloadMedia(ctx, group.String(), "SF1")
+			if err != nil {
+				errs <- err
+				return
+			}
+			paths <- att.Path
+		}()
+	}
+	<-started
+	time.Sleep(30 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+	close(errs)
+	close(paths)
+	for err := range errs {
+		t.Fatalf("singleflight DownloadMedia error: %v", err)
+	}
+	if got := dlCalls.Load(); got != 1 {
+		t.Fatalf("expected singleflight to download once, got %d calls", got)
+	}
+	if _, err := c.DownloadMedia(ctx, group.String(), "EXP1"); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("expected expired error for 410, got %v", err)
 	}
 }
