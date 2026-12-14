@@ -1,10 +1,19 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"io"
+	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/victorgmbraga/whatsapp-mcp/internal/mcpserver"
+	"github.com/victorgmbraga/whatsapp-mcp/internal/store"
 )
 
 // An old client config that still passes a sending flag must fail with a
@@ -87,5 +96,161 @@ func TestChatAllowlist(t *testing.T) {
 		if _, err := parseAllowedChats(raw); err == nil {
 			t.Errorf("accepted invalid scope %q", raw)
 		}
+	}
+}
+
+func TestParseByteSize(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want int64
+	}{
+		{"0", 0},
+		{"0GiB", 0},
+		{"4096", 4096},
+		{"4096B", 4096},
+		{"1K", 1 << 10},
+		{"1KiB", 1 << 10},
+		{"1KB", 1000},
+		{"512MiB", 512 << 20},
+		{"100MB", 100 * 1000 * 1000},
+		{"1G", 1 << 30},
+		{"10GiB", 10 << 30},
+		{" 10gib ", 10 << 30},
+		{"2GB", 2 * 1000 * 1000 * 1000},
+		{"1T", 1 << 40},
+		{"1TiB", 1 << 40},
+		{"1TB", 1000 * 1000 * 1000 * 1000},
+	}
+	for _, tc := range cases {
+		got, err := parseByteSize(tc.raw)
+		if err != nil || got != tc.want {
+			t.Errorf("parseByteSize(%q) = %d, %v; want %d, nil", tc.raw, got, err, tc.want)
+		}
+	}
+
+	if got, err := parseByteSize("9223372036854775807"); err != nil || got != math.MaxInt64 {
+		t.Errorf("parseByteSize(MaxInt64) = %d, %v", got, err)
+	}
+
+	for _, bad := range []string{
+		"",
+		"   ",
+		"abc",
+		"-1G",
+		"+1G",
+		"10GiBx",
+		"10.5G",
+		"9223372036854775808",
+		"8388608TiB",
+		"99999999999999999999999G",
+	} {
+		if got, err := parseByteSize(bad); err == nil {
+			t.Errorf("parseByteSize(%q) unexpectedly succeeded with %d", bad, got)
+		}
+	}
+}
+
+func TestResolveMediaCacheMax(t *testing.T) {
+	noEnv := func(string) (string, bool) { return "", false }
+	withEnv := func(val string) func(string) (string, bool) {
+		return func(k string) (string, bool) {
+			if k == "WHATSAPP_MEDIA_CACHE_MAX" {
+				return val, true
+			}
+			return "", false
+		}
+	}
+
+	got, err := resolveMediaCacheMax(defaultMediaCacheMax, false, noEnv)
+	if err != nil || got != 10<<30 {
+		t.Fatalf("default: got %d, %v", got, err)
+	}
+
+	got, err = resolveMediaCacheMax(defaultMediaCacheMax, false, withEnv("512MiB"))
+	if err != nil || got != 512<<20 {
+		t.Fatalf("env override: got %d, %v", got, err)
+	}
+
+	got, err = resolveMediaCacheMax("2GiB", true, withEnv("512MiB"))
+	if err != nil || got != 2<<30 {
+		t.Fatalf("flag must beat env: got %d, %v", got, err)
+	}
+
+	if _, err := resolveMediaCacheMax(defaultMediaCacheMax, false, withEnv("")); err == nil {
+		t.Fatal("empty WHATSAPP_MEDIA_CACHE_MAX should be rejected")
+	}
+}
+
+func TestRunArgsVersionAndUnknownCommand(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if err := runArgs([]string{"version"}, &stdout, &stderr); err != nil {
+		t.Fatalf("version: %v", err)
+	}
+	if strings.TrimSpace(stdout.String()) != version {
+		t.Fatalf("want version %q, got %q", version, stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	err := runArgs([]string{"unknowncmd"}, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), `unknown command "unknowncmd"`) {
+		t.Fatalf("want unknown command error, got %v", err)
+	}
+	if !strings.Contains(stderr.String(), "--media-cache-max") {
+		t.Fatalf("usage on stderr should document --media-cache-max, got %q", stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := runArgs([]string{"--media-cache-max", "bad"}, &stdout, &stderr); err == nil {
+		t.Fatal("invalid --media-cache-max should fail")
+	}
+}
+
+func TestServeHTTPStartupHealthzAndShutdown(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	ready := make(chan string, 1)
+	done := make(chan error, 1)
+	const token = "wamcp_" + "0123456789abcdef0123456789abcdef"
+
+	go func() {
+		done <- serveHTTPReady(ctx, mcpserver.Deps{Store: st}, "127.0.0.1:0", token, io.Discard, ready)
+	}()
+
+	var addr string
+	select {
+	case addr = <-ready:
+	case err := <-done:
+		t.Fatalf("serveHTTP exited early: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for HTTP server startup")
+	}
+
+	resp, err := http.Get("http://" + addr + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+		t.Fatalf("GET /healthz = %d %q, want 200 ok", resp.StatusCode, string(body))
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("shutdown returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for clean HTTP shutdown")
 	}
 }

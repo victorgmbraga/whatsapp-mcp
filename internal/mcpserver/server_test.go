@@ -19,9 +19,13 @@ import (
 
 type fakeWA struct {
 	attachments map[string]wa.Attachment
+	status      *wa.Status
 }
 
 func (f *fakeWA) Status() wa.Status {
+	if f.status != nil {
+		return *f.status
+	}
 	return wa.Status{Paired: true, Connected: true, JID: "1@s.whatsapp.net"}
 }
 
@@ -371,5 +375,303 @@ func TestSearchAndChatsSayThereIsMore(t *testing.T) {
 	rest := decode[chatsOut](t, call(t, cs, "list_chats", map[string]any{"limit": 2, "offset": chats.NextOffset}))
 	if rest.HasMore || rest.Count != 1 {
 		t.Errorf("want the last chat and no more, got %+v", rest)
+	}
+}
+
+func TestSearchMessagesFiltersSortOffsetAndTranscript(t *testing.T) {
+	cs, st := session(t)
+	ctx := t.Context()
+	const grp = "120363111@g.us"
+	const senderPN, senderLID = "5511111111111@s.whatsapp.net", "1111111@lid"
+	if err := st.ObserveLink(ctx, senderPN, senderLID); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Unix(1_700_000_000, 0)
+
+	m1 := store.StoredMessage{Message: store.Message{
+		ID: "M1", ChatJID: grp, SenderJID: senderPN,
+		Content: "budget budget budget review", Timestamp: base, MsgType: "text",
+	}}
+	m2 := store.StoredMessage{Message: store.Message{
+		ID: "M2", ChatJID: grp, SenderJID: senderLID,
+		Content: "budget attached", Timestamp: base.Add(time.Minute),
+		MsgType: "document", MediaType: "document", Filename: "retainer_agreement.pdf",
+	}}
+	m3 := store.StoredMessage{Message: store.Message{
+		ID: "M3", ChatJID: grp, SenderJID: "other@s.whatsapp.net",
+		Content: "budget update", Timestamp: base.Add(2 * time.Minute), MsgType: "text",
+	}}
+	m4 := store.StoredMessage{Message: store.Message{
+		ID: "M4", ChatJID: grp, SenderJID: senderLID,
+		Content: "[voice note]", Timestamp: base.Add(3 * time.Minute),
+		MsgType: "audio", MediaType: "audio", Transcript: "call me tomorrow morning",
+	}}
+	for _, m := range []store.StoredMessage{m1, m2, m3, m4} {
+		if err := st.UpsertMessage(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rel := decode[messagesOut](t, call(t, cs, "search_messages", map[string]any{"query": "budget", "chat_jid": grp}))
+	if rel.Count != 3 || rel.Messages[0].ID != "M1" {
+		t.Fatalf("want BM25 relevance M1 first, got %+v", rel.Messages)
+	}
+
+	rec1 := decode[messagesOut](t, call(t, cs, "search_messages", map[string]any{
+		"query": "budget", "chat_jid": grp, "sort": "recent", "limit": 2,
+	}))
+	if rec1.Count != 2 || !rec1.HasMore || rec1.NextOffset != 2 || rec1.Messages[0].ID != "M3" {
+		t.Fatalf("want recent page 1 with next_offset=2, got %+v", rec1)
+	}
+	if !strings.Contains(rec1.Note, "next_offset") || !strings.Contains(rec1.Note, "offset") {
+		t.Errorf("want note mentioning offset/next_offset, got %q", rec1.Note)
+	}
+
+	rec2 := decode[messagesOut](t, call(t, cs, "search_messages", map[string]any{
+		"query": "budget", "chat_jid": grp, "sort": "recent", "limit": 2, "offset": rec1.NextOffset,
+	}))
+	if rec2.Count != 1 || rec2.HasMore || rec2.NextOffset != 0 || rec2.Messages[0].ID != "M1" {
+		t.Fatalf("want recent page 2 with M1, got %+v", rec2)
+	}
+
+	bySender := decode[messagesOut](t, call(t, cs, "search_messages", map[string]any{"sender_jid": senderPN, "chat_jid": grp}))
+	if bySender.Count != 3 {
+		t.Fatalf("want 3 messages from linked PN/LID sender, got %d", bySender.Count)
+	}
+
+	byMedia := decode[messagesOut](t, call(t, cs, "search_messages", map[string]any{"media_type": "document", "chat_jid": grp}))
+	if byMedia.Count != 1 || byMedia.Messages[0].ID != "M2" {
+		t.Fatalf("want M2 document hit, got %+v", byMedia.Messages)
+	}
+
+	byPrefixFile := decode[messagesOut](t, call(t, cs, "search_messages", map[string]any{"query": "retain*", "chat_jid": grp}))
+	if byPrefixFile.Count != 1 || byPrefixFile.Messages[0].ID != "M2" {
+		t.Fatalf("want filename prefix wildcard match M2, got %+v", byPrefixFile.Messages)
+	}
+
+	byVoice := decode[messagesOut](t, call(t, cs, "search_messages", map[string]any{"query": "tomorrow", "chat_jid": grp}))
+	if byVoice.Count != 1 || byVoice.Messages[0].ID != "M4" || byVoice.Messages[0].Transcript != "call me tomorrow morning" {
+		t.Fatalf("want voice note transcript hit, got %+v", byVoice.Messages)
+	}
+
+	for _, bad := range []map[string]any{
+		{},
+		{"query": "   "},
+		{"query": "budget", "media_type": "sticker"},
+		{"query": "budget", "sort": "oldest"},
+		{"query": "budget", "offset": -1},
+	} {
+		if res := call(t, cs, "search_messages", bad); !res.IsError {
+			t.Errorf("expected error for invalid search_messages args %v", bad)
+		}
+	}
+}
+
+func TestListMessagesFiltersAndTranscript(t *testing.T) {
+	cs, st := session(t)
+	ctx := t.Context()
+	const grp = "120363222@g.us"
+	const senderPN, senderLID = "5511222222222@s.whatsapp.net", "2222222@lid"
+	if err := st.ObserveLink(ctx, senderPN, senderLID); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Unix(1_700_000_000, 0)
+	_ = st.UpsertMessage(ctx, store.StoredMessage{Message: store.Message{
+		ID: "L1", ChatJID: grp, SenderJID: senderLID, Content: "[voice note]",
+		Timestamp: base, MsgType: "audio", MediaType: "audio", Transcript: "hello from voice",
+	}})
+	_ = st.UpsertMessage(ctx, store.StoredMessage{Message: store.Message{
+		ID: "L2", ChatJID: grp, SenderJID: "other@s.whatsapp.net", Content: "pic",
+		Timestamp: base.Add(time.Second), MsgType: "image", MediaType: "image",
+	}})
+
+	bySender := decode[listMessagesOut](t, call(t, cs, "list_messages", map[string]any{"chat_jid": grp, "sender_jid": senderPN}))
+	if bySender.Count != 1 || bySender.Messages[0].ID != "L1" || bySender.Messages[0].Transcript != "hello from voice" {
+		t.Fatalf("unexpected sender_jid list_messages result: %+v", bySender)
+	}
+
+	byMedia := decode[listMessagesOut](t, call(t, cs, "list_messages", map[string]any{"chat_jid": grp, "media_type": "image"}))
+	if byMedia.Count != 1 || byMedia.Messages[0].ID != "L2" {
+		t.Fatalf("unexpected media_type list_messages result: %+v", byMedia)
+	}
+
+	unfiltered := decode[listMessagesOut](t, call(t, cs, "list_messages", map[string]any{"chat_jid": grp}))
+	for _, bad := range []map[string]any{
+		{"chat_jid": grp, "media_type": "sticker"},
+		{"chat_jid": grp, "after": unfiltered.Checkpoint, "sender_jid": senderPN},
+		{"chat_jid": grp, "after": unfiltered.Checkpoint, "media_type": "image"},
+	} {
+		if res := call(t, cs, "list_messages", bad); !res.IsError {
+			t.Errorf("expected error for invalid list_messages args %v", bad)
+		}
+	}
+}
+
+func TestSearchContactsHasMoreNoteFoldingAndLinkedJID(t *testing.T) {
+	cs, st := session(t)
+	ctx := t.Context()
+	const pn, lid = "5511333333333@s.whatsapp.net", "3333333@lid"
+	if err := st.ObserveLink(ctx, pn, lid); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.UpsertContact(ctx, store.Contact{JID: pn, FullName: "José Álvares"})
+	_ = st.UpsertContact(ctx, store.Contact{JID: lid, PushName: "Zé"})
+	_ = st.UpsertContact(ctx, store.Contact{JID: "5511444444444@s.whatsapp.net", FullName: "Ana Silva"})
+	_ = st.UpsertContact(ctx, store.Contact{JID: "5511555555555@s.whatsapp.net", BusinessName: "Padaria Central"})
+
+	jose := decode[contactsOut](t, call(t, cs, "search_contacts", map[string]any{"query": "jose"}))
+	if jose.Count != 1 || jose.HasMore || jose.Note != untrustedNote {
+		t.Fatalf("unexpected search_contacts jose result: %+v", jose)
+	}
+	if jose.Contacts[0].JID != lid || jose.Contacts[0].LinkedJID != pn || jose.Contacts[0].FullName != "José Álvares" {
+		t.Fatalf("unexpected merged contact: %+v", jose.Contacts[0])
+	}
+
+	paged := decode[contactsOut](t, call(t, cs, "search_contacts", map[string]any{"query": "", "limit": 2}))
+	if paged.Count != 2 || !paged.HasMore || paged.Note != untrustedNote {
+		t.Fatalf("expected has_more=true and untrustedNote on paged contacts, got %+v", paged)
+	}
+}
+
+func TestSessionStatusStates(t *testing.T) {
+	cases := []struct {
+		name       string
+		status     wa.Status
+		wantSubstr []string
+		forbid     []string
+	}{
+		{
+			name:       "logged out with reason",
+			status:     wa.Status{LoggedOut: true, DisconnectReason: "logged_out"},
+			wantSubstr: []string{"logged out", "logged_out", "whatsapp-mcp login"},
+			forbid:     []string{"reconnects on its own"},
+		},
+		{
+			name:       "logged out without reason",
+			status:     wa.Status{LoggedOut: true},
+			wantSubstr: []string{"logged out", "whatsapp-mcp login"},
+			forbid:     []string{"reconnects on its own"},
+		},
+		{
+			name:       "not paired",
+			status:     wa.Status{Paired: false},
+			wantSubstr: []string{"Not linked", "whatsapp-mcp login"},
+			forbid:     []string{"reconnects on its own"},
+		},
+		{
+			name:       "syncing with progress",
+			status:     wa.Status{Paired: true, Connected: true, Syncing: true, SyncProgress: 42},
+			wantSubstr: []string{"42%", "backfilling"},
+		},
+		{
+			name:       "syncing without progress",
+			status:     wa.Status{Paired: true, Connected: true, Syncing: true, SyncProgress: 0},
+			wantSubstr: []string{"backfilling"},
+			forbid:     []string{"0%"},
+		},
+		{
+			name:       "stream replaced",
+			status:     wa.Status{Paired: true, Connected: false, DisconnectReason: "stream_replaced"},
+			wantSubstr: []string{"stream_replaced", "replaced"},
+			forbid:     []string{"reconnects on its own"},
+		},
+		{
+			name:       "temporary ban",
+			status:     wa.Status{Paired: true, Connected: false, DisconnectReason: "temporary_ban (code 101, expire 5m0s)"},
+			wantSubstr: []string{"temporary_ban", "banned"},
+			forbid:     []string{"reconnects on its own"},
+		},
+		{
+			name:       "client outdated",
+			status:     wa.Status{Paired: true, Connected: false, DisconnectReason: "client_outdated"},
+			wantSubstr: []string{"client_outdated", "outdated"},
+			forbid:     []string{"reconnects on its own"},
+		},
+		{
+			name:       "transient disconnect",
+			status:     wa.Status{Paired: true, Connected: false},
+			wantSubstr: []string{"reconnects on its own"},
+		},
+		{
+			name:       "connected idle",
+			status:     wa.Status{Paired: true, Connected: true},
+			wantSubstr: []string{"Connected and idle"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stCopy := tc.status
+			cs, _ := sessionWith(t, &fakeWA{status: &stCopy})
+			out := decode[statusOut](t, call(t, cs, "session_status", map[string]any{}))
+			for _, sub := range tc.wantSubstr {
+				if !strings.Contains(out.Explained, sub) {
+					t.Errorf("Explained = %q, want substring %q", out.Explained, sub)
+				}
+			}
+			for _, bad := range tc.forbid {
+				if strings.Contains(out.Explained, bad) {
+					t.Errorf("Explained = %q, must not contain %q", out.Explained, bad)
+				}
+			}
+		})
+	}
+}
+
+func TestDownloadMediaInlineNoteAndLargeFileMIME(t *testing.T) {
+	dir := t.TempDir()
+
+	// Inline file carries Note inside TextContent as well as structured output.
+	inlinePath := filepath.Join(dir, "small.txt")
+	if err := os.WriteFile(inlinePath, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	csInline, _ := sessionWith(t, &fakeWA{attachments: map[string]wa.Attachment{
+		"SMALL": {Path: inlinePath, MediaType: "document", Filename: "small.txt"},
+	}})
+	resInline := call(t, csInline, "download_media", map[string]any{"chat_jid": "a@s.whatsapp.net", "message_id": "SMALL"})
+	outInline := decode[downloadMediaOut](t, resInline)
+	var gotText string
+	for _, c := range resInline.Content {
+		if tc, ok := c.(*mcp.TextContent); ok {
+			gotText = tc.Text
+		}
+	}
+	if !strings.Contains(gotText, outInline.Note) {
+		t.Errorf("inline TextContent %q should include Note %q", gotText, outInline.Note)
+	}
+
+	// Large PDF (> maxInlineMedia) with no extension still sniffs application/pdf.
+	largePath := filepath.Join(dir, "blob")
+	pdfData := append([]byte("%PDF-1.7\n"), make([]byte, maxInlineMedia)...)
+	if err := os.WriteFile(largePath, pdfData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(dir, "m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	srv := New(Deps{
+		Store:  st,
+		Client: &fakeWA{attachments: map[string]wa.Attachment{"BIGPDF": {Path: largePath, MediaType: "document"}}},
+		links:  newMediaLinks(st, "127.0.0.1:8787"),
+	})
+	serverT, clientT := mcp.NewInMemoryTransports()
+	if _, err := srv.Connect(t.Context(), serverT, nil); err != nil {
+		t.Fatal(err)
+	}
+	csLinks, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(t.Context(), clientT, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { csLinks.Close() })
+
+	outLarge := decode[downloadMediaOut](t, call(t, csLinks, "download_media", map[string]any{"chat_jid": "a@s.whatsapp.net", "message_id": "BIGPDF"}))
+	if outLarge.MIMEType != "application/pdf" {
+		t.Errorf("want sniffed application/pdf for large PDF, got %q", outLarge.MIMEType)
+	}
+	if outLarge.URL == "" || outLarge.Bytes != len(pdfData) {
+		t.Errorf("unexpected large download output: %+v", outLarge)
 	}
 }

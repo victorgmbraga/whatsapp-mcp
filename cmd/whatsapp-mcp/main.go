@@ -11,13 +11,18 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"math"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -31,10 +36,12 @@ import (
 // version is overridden at release time with -ldflags.
 var version = "dev"
 
+const defaultMediaCacheMax = "10GiB"
+
 const usage = `whatsapp-mcp - a read-only WhatsApp MCP server for a local agent
 
 Usage:
-  whatsapp-mcp [flags]          Link if needed, then serve MCP over HTTP
+  whatsapp-mcp [flags]          Serve MCP over HTTP (run login first)
   whatsapp-mcp login            Link this device and exit
   whatsapp-mcp version          Print the version
 
@@ -47,6 +54,10 @@ Flags:
                       Required to serve. A file rather than a flag, because
                       every user on the machine can read a process's flags.
                       Under systemd, pass it with LoadCredential
+  --media-cache-max SIZE
+                      Maximum downloaded media kept on disk (default 10GiB).
+                      Pass 0 to disable cache eviction. Or set
+                      WHATSAPP_MEDIA_CACHE_MAX
   --debug             Verbose WhatsApp protocol logging on stderr
   --device-name NAME  What shows under Linked Devices on your phone.
                       Default "WhatsApp MCP". Only applied when pairing, so
@@ -78,25 +89,29 @@ func main() {
 }
 
 func run() error {
+	return runArgs(os.Args[1:], os.Stdout, os.Stderr)
+}
+
+func runArgs(args []string, stdout, stderr io.Writer) error {
 	defaultDir := ""
 	if home, err := os.UserHomeDir(); err == nil {
 		defaultDir = filepath.Join(home, ".whatsapp-mcp")
 	}
 
 	fs := flag.NewFlagSet("whatsapp-mcp", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
-	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
+	fs.SetOutput(stderr)
+	fs.Usage = func() { fmt.Fprint(stderr, usage) }
 
 	dataDir := fs.String("data-dir", defaultDir, "where session and history live")
 	debug := fs.Bool("debug", false, "verbose protocol logging")
 	deviceName := fs.String("device-name", "WhatsApp MCP", "name shown under Linked Devices on your phone")
 	httpAddr := fs.String("http", "127.0.0.1:8787", "loopback address to listen on")
 	tokenFile := fs.String("token-file", "", "file holding the bearer token")
+	mediaCacheRaw := fs.String("media-cache-max", defaultMediaCacheMax, "maximum downloaded media kept on disk (0 disables eviction)")
 	sttProvider := fs.String("transcribe", "", "local or groq")
 	sttModel := fs.String("transcribe-model", "", "override the provider default model")
 	sttLang := fs.String("transcribe-lang", "", "ISO-639-1 language hint")
 
-	args := os.Args[1:]
 	command := ""
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		command, args = args[0], args[1:]
@@ -110,13 +125,24 @@ func run() error {
 
 	switch command {
 	case "version":
-		fmt.Println(version)
+		fmt.Fprintln(stdout, version)
 		return nil
 	case "", "login":
 		// handled below
 	default:
 		fs.Usage()
 		return fmt.Errorf("unknown command %q", command)
+	}
+
+	var mediaCacheFlagSet bool
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "media-cache-max" {
+			mediaCacheFlagSet = true
+		}
+	})
+	mediaCacheMax, err := resolveMediaCacheMax(*mediaCacheRaw, mediaCacheFlagSet, os.LookupEnv)
+	if err != nil {
+		return err
 	}
 
 	if *dataDir == "" {
@@ -163,16 +189,17 @@ func run() error {
 		return err
 	}
 	if stt != nil {
-		fmt.Fprintf(os.Stderr, "Transcribing voice notes with %s.\n", stt.Name())
+		fmt.Fprintf(stderr, "Transcribing voice notes with %s.\n", stt.Name())
 	}
 
 	client, err := wa.New(ctx, wa.Options{
-		DataDir:     *dataDir,
-		Store:       st,
-		Out:         os.Stderr,
-		Debug:       *debug,
-		Transcriber: stt,
-		DeviceName:  *deviceName,
+		DataDir:            *dataDir,
+		Store:              st,
+		Out:                stderr,
+		Debug:              *debug,
+		Transcriber:        stt,
+		DeviceName:         *deviceName,
+		MediaCacheMaxBytes: mediaCacheMax,
 	})
 	if err != nil {
 		return err
@@ -193,14 +220,72 @@ func run() error {
 		if err := client.WaitForAuthentication(ctx); err != nil {
 			return err
 		}
-		fmt.Fprintln(os.Stderr, "Linked. Start the service now.")
+		fmt.Fprintln(stderr, "Linked. Start the service now.")
 		return nil
 	}
 
 	mcpserver.Version = version
-	fmt.Fprintln(os.Stderr, "Read-only. This server cannot send messages.")
+	fmt.Fprintln(stderr, "Read-only. This server cannot send messages.")
 
-	return serveHTTP(ctx, mcpserver.Deps{Store: st.Scope(allowed), Client: client}, *httpAddr, token)
+	return serveHTTP(ctx, mcpserver.Deps{Store: st.Scope(allowed), Client: client}, *httpAddr, token, stderr)
+}
+
+var byteSizeUnits = map[string]uint64{
+	"":    1,
+	"b":   1,
+	"k":   1 << 10,
+	"kib": 1 << 10,
+	"kb":  1000,
+	"m":   1 << 20,
+	"mib": 1 << 20,
+	"mb":  1000 * 1000,
+	"g":   1 << 30,
+	"gib": 1 << 30,
+	"gb":  1000 * 1000 * 1000,
+	"t":   1 << 40,
+	"tib": 1 << 40,
+	"tb":  1000 * 1000 * 1000 * 1000,
+}
+
+func resolveMediaCacheMax(flagVal string, flagSet bool, envLookup func(string) (string, bool)) (int64, error) {
+	raw := flagVal
+	if !flagSet {
+		if envVal, ok := envLookup("WHATSAPP_MEDIA_CACHE_MAX"); ok {
+			raw = envVal
+		}
+	}
+	n, err := parseByteSize(raw)
+	if err != nil {
+		return 0, fmt.Errorf("--media-cache-max: %w", err)
+	}
+	return n, nil
+}
+
+func parseByteSize(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, fmt.Errorf("size cannot be empty")
+	}
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == 0 {
+		return 0, fmt.Errorf("invalid byte size %q", raw)
+	}
+	n, err := strconv.ParseUint(s[:i], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid byte size %q: %w", raw, err)
+	}
+	unit := strings.ToLower(strings.TrimSpace(s[i:]))
+	mult, ok := byteSizeUnits[unit]
+	if !ok {
+		return 0, fmt.Errorf("unknown size suffix in %q", raw)
+	}
+	if n > uint64(math.MaxInt64)/mult {
+		return 0, fmt.Errorf("byte size %q is too large", raw)
+	}
+	return int64(n * mult), nil
 }
 
 func parseAllowedChats(raw string) ([]string, error) {
@@ -243,28 +328,53 @@ func readToken(path string) (string, error) {
 
 // serveHTTP runs the streamable HTTP transport and shuts down cleanly on
 // signal, so the WhatsApp session is not left half open.
-func serveHTTP(ctx context.Context, deps mcpserver.Deps, addr, token string) error {
-	httpSrv, err := mcpserver.NewHTTP(deps, addr, token)
+func serveHTTP(ctx context.Context, deps mcpserver.Deps, addr, token string, out io.Writer) error {
+	return serveHTTPReady(ctx, deps, addr, token, out, nil)
+}
+
+func serveHTTPReady(ctx context.Context, deps mcpserver.Deps, addr, token string, out io.Writer, ready chan<- string) error {
+	if err := mcpserver.RequireLoopback(addr); err != nil {
+		return err
+	}
+	if strings.TrimSpace(token) == "" {
+		return fmt.Errorf("refusing to serve HTTP without a token")
+	}
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
+	bound := ln.Addr().String()
+	httpSrv, err := mcpserver.NewHTTP(deps, bound, token)
+	if err != nil {
+		_ = ln.Close()
+		return err
+	}
 
-	fmt.Fprintf(os.Stderr, "MCP server ready on http://%s\n", addr)
+	fmt.Fprintf(out, "MCP server ready on http://%s\n", bound)
+	if ready != nil {
+		ready <- bound
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
+		close(errCh)
 	}()
 
 	select {
-	case err := <-errCh:
-		return err
+	case err, ok := <-errCh:
+		if ok && err != nil {
+			return err
+		}
+		return nil
 	case <-ctx.Done():
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		return httpSrv.Shutdown(shutdown)
+		err := httpSrv.Shutdown(shutdown)
+		<-errCh
+		return err
 	}
 }
 
