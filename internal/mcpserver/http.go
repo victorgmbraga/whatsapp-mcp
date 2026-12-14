@@ -22,6 +22,12 @@ func NewToken() (string, error) {
 	return "wamcp_" + hex.EncodeToString(b), nil
 }
 
+// NewHTTP wires the same chat permissions and bearer token into both routes.
+func NewHTTP(d Deps, addr, token string) (*http.Server, error) {
+	d.links = newMediaLinks(d.Store, addr)
+	return httpServer(New(d), addr, token, d.links)
+}
+
 // HTTPServer serves MCP over streamable HTTP to an agent on the same machine.
 //
 // Two things are mandatory and there is no way around either.
@@ -34,6 +40,10 @@ func NewToken() (string, error) {
 // reach this from the network, and the SDK's DNS rebinding protection, which
 // only accepts loopback Host headers, stays on.
 func HTTPServer(srv *mcp.Server, addr, token string) (*http.Server, error) {
+	return httpServer(srv, addr, token, nil)
+}
+
+func httpServer(srv *mcp.Server, addr, token string, links *mediaLinks) (*http.Server, error) {
 	if strings.TrimSpace(token) == "" {
 		return nil, fmt.Errorf("refusing to serve HTTP without a token")
 	}
@@ -54,6 +64,9 @@ func HTTPServer(srv *mcp.Server, addr, token string) (*http.Server, error) {
 		w.Write([]byte("ok"))
 	})
 
+	if links != nil {
+		mux.Handle("GET /media/{ticket}", requireToken(token, links))
+	}
 	mux.Handle("/", requireToken(token, handler))
 
 	return &http.Server{

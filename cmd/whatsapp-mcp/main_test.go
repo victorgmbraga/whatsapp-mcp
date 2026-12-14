@@ -77,3 +77,15 @@ func TestCurrentFlagsPass(t *testing.T) {
 		}
 	}
 }
+
+func TestChatAllowlist(t *testing.T) {
+	got, err := parseAllowedChats("123@s.whatsapp.net, 445@lid,123-456@g.us,999@g.us")
+	if err != nil || len(got) != 4 || got[1] != "445@lid" {
+		t.Fatalf("%v %v", got, err)
+	}
+	for _, raw := range []string{"", "*", "@lid", "123@lid,", "0@lid, *", "123@sXwhatsapp.net", "123@other"} {
+		if _, err := parseAllowedChats(raw); err == nil {
+			t.Errorf("accepted invalid scope %q", raw)
+		}
+	}
+}

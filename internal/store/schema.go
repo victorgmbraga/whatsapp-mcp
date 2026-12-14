@@ -31,6 +31,23 @@ CREATE TABLE IF NOT EXISTS chats (
 
 CREATE INDEX IF NOT EXISTS idx_chats_recent ON chats(last_message_time DESC);
 
+-- Retain contradictory evidence. A later observation can invalidate a link.
+CREATE TABLE IF NOT EXISTS chat_links (
+    pn TEXT NOT NULL, lid TEXT NOT NULL, PRIMARY KEY (pn, lid)
+);
+CREATE INDEX IF NOT EXISTS idx_links_lid ON chat_links(lid, pn);
+CREATE VIEW IF NOT EXISTS verified_links AS
+    SELECT a.pn, a.lid FROM chat_links a
+    WHERE NOT EXISTS (SELECT 1 FROM chat_links b WHERE b.pn=a.pn AND b.lid<>a.lid)
+      AND NOT EXISTS (SELECT 1 FROM chat_links b WHERE b.lid=a.lid AND b.pn<>a.pn);
+
+CREATE TABLE IF NOT EXISTS history_bounds (
+    jid TEXT PRIMARY KEY, more_on_phone INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS missing_messages (
+    chat_jid TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (id, chat_jid)
+);
+
 -- A real contact table. other implementations has none, so its
 -- search_contacts is really a chat-name search and push names are never
 -- resolved.
@@ -66,6 +83,8 @@ CREATE TABLE IF NOT EXISTS messages (
 	-- When the text was last corrected, in unix milliseconds. 0 if never.
 	-- Databases from before this column get it in migrate.
 	edited_at       INTEGER NOT NULL DEFAULT 0,
+	-- An edit arrived before the original, possibly on its other address.
+	pending_edit    INTEGER NOT NULL DEFAULT 0,
 	-- Who the message @-mentions, as JIDs separated by spaces. The text
 	-- carries only the number WhatsApp writes after the @.
 	mentions        TEXT    NOT NULL DEFAULT '',
@@ -136,5 +155,42 @@ CREATE TRIGGER IF NOT EXISTS messages_fts_update AFTER UPDATE ON messages BEGIN
 	VALUES ('delete', old.rowid, old.content, old.transcript);
 	INSERT INTO messages_fts(rowid, content, transcript)
 	VALUES (new.rowid, new.content, new.transcript);
+END;
+`
+
+// Created after migrate adds the columns referenced by the trigger.
+const reconcileSchema = `
+-- History may deliver a change before the original, under the peer's
+-- other address. Move only placeholders, never an existing original.
+-- This runs in the same statement as the upsert, before it checks the key.
+CREATE VIEW IF NOT EXISTS chat_peers AS
+ SELECT pn AS jid, lid AS peer FROM verified_links
+ UNION ALL SELECT lid, pn FROM verified_links;
+
+CREATE TRIGGER IF NOT EXISTS reconcile_pending BEFORE INSERT ON messages
+WHEN new.deleted = 0 AND new.edited_at = 0 AND new.msg_type <> ''
+ AND EXISTS (SELECT 1 FROM chat_peers WHERE jid = new.chat_jid)
+BEGIN
+ UPDATE messages SET chat_jid = new.chat_jid, sender_jid = new.sender_jid
+ WHERE chat_jid = (SELECT peer FROM chat_peers WHERE jid = new.chat_jid)
+   AND id = new.id AND pending_edit = 1 AND is_from_me = new.is_from_me
+   AND NOT EXISTS (SELECT 1 FROM messages WHERE chat_jid = new.chat_jid AND id = new.id);
+
+ INSERT INTO reactions (chat_jid, target_id, sender_jid, is_from_me, emoji, sent_at_ms)
+ SELECT new.chat_jid, target_id,
+        CASE WHEN is_from_me THEN sender_jid ELSE new.chat_jid END,
+        is_from_me, emoji, sent_at_ms
+ FROM reactions r
+ WHERE r.chat_jid = (SELECT peer FROM chat_peers WHERE jid = new.chat_jid)
+   AND r.target_id = new.id
+   AND NOT EXISTS (SELECT 1 FROM messages WHERE chat_jid = r.chat_jid AND id = new.id)
+ ON CONFLICT(chat_jid, target_id, sender_jid) DO UPDATE SET
+   emoji = excluded.emoji, sent_at_ms = excluded.sent_at_ms
+ WHERE excluded.sent_at_ms >= reactions.sent_at_ms;
+
+ DELETE FROM reactions
+ WHERE chat_jid = (SELECT peer FROM chat_peers WHERE jid = new.chat_jid)
+   AND target_id = new.id
+   AND NOT EXISTS (SELECT 1 FROM messages WHERE chat_jid = reactions.chat_jid AND id = new.id);
 END;
 `

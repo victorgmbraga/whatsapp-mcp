@@ -17,11 +17,10 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
-
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/victorgmbraga/whatsapp-mcp/internal/mcpserver"
 	"github.com/victorgmbraga/whatsapp-mcp/internal/store"
@@ -62,6 +61,9 @@ Transcription (optional, off by default):
   groq reads GROQ_API_KEY from the environment, never from a flag.
   local runs the openai-whisper command, which needs ffmpeg, and sends
   nothing anywhere.
+
+Optional WHATSAPP_ALLOWED_CHATS restricts reads to comma-separated chat JIDs.
+An empty value is refused. Unset it to read all chats.
 
 This server cannot send messages. There is no flag to turn that on.
 
@@ -124,8 +126,15 @@ func run() error {
 	// Check everything serving needs before touching WhatsApp, so a bad
 	// config fails at once instead of after a connection is made.
 	var token string
+	var allowed []string
 	if command == "" {
 		var err error
+		if raw, set := os.LookupEnv("WHATSAPP_ALLOWED_CHATS"); set {
+			allowed, err = parseAllowedChats(raw)
+			if err != nil {
+				return err
+			}
+		}
 		if token, err = readToken(*tokenFile); err != nil {
 			return err
 		}
@@ -181,6 +190,9 @@ func run() error {
 	}
 
 	if command == "login" {
+		if err := client.WaitForAuthentication(ctx); err != nil {
+			return err
+		}
 		fmt.Fprintln(os.Stderr, "Linked. Start the service now.")
 		return nil
 	}
@@ -188,8 +200,19 @@ func run() error {
 	mcpserver.Version = version
 	fmt.Fprintln(os.Stderr, "Read-only. This server cannot send messages.")
 
-	srv := mcpserver.New(mcpserver.Deps{Store: st, Client: client})
-	return serveHTTP(ctx, srv, *httpAddr, token)
+	return serveHTTP(ctx, mcpserver.Deps{Store: st.Scope(allowed), Client: client}, *httpAddr, token)
+}
+
+func parseAllowedChats(raw string) ([]string, error) {
+	valid := regexp.MustCompile(`^([0-9]+@(s\.whatsapp\.net|lid)|[0-9]+(-[0-9]+)?@g\.us)$`)
+	jids := strings.Split(raw, ",")
+	for i, jid := range jids {
+		jids[i] = strings.TrimSpace(jid)
+		if !valid.MatchString(jids[i]) {
+			return nil, fmt.Errorf("WHATSAPP_ALLOWED_CHATS requires exact chat JIDs separated by commas")
+		}
+	}
+	return jids, nil
 }
 
 // readToken loads the bearer token from a file.
@@ -220,8 +243,8 @@ func readToken(path string) (string, error) {
 
 // serveHTTP runs the streamable HTTP transport and shuts down cleanly on
 // signal, so the WhatsApp session is not left half open.
-func serveHTTP(ctx context.Context, srv *mcp.Server, addr, token string) error {
-	httpSrv, err := mcpserver.HTTPServer(srv, addr, token)
+func serveHTTP(ctx context.Context, deps mcpserver.Deps, addr, token string) error {
+	httpSrv, err := mcpserver.NewHTTP(deps, addr, token)
 	if err != nil {
 		return err
 	}

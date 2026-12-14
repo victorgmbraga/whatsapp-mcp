@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -40,6 +41,17 @@ const (
 
 // onMessage persists a live incoming or outgoing message.
 func (c *Client) onMessage(ctx context.Context, evt *events.Message) {
+	// In a direct chat the alternate address belongs to the peer. On
+	// outgoing messages SenderAlt would identify our own account.
+	if !evt.Info.IsGroup {
+		alt := evt.Info.SenderAlt
+		if evt.Info.IsFromMe {
+			alt = evt.Info.RecipientAlt
+		}
+		if !alt.IsEmpty() {
+			_ = c.st.ObserveLink(ctx, evt.Info.Chat.ToNonAD().String(), alt.ToNonAD().String())
+		}
+	}
 	// whatsmeow has already taken the view-once envelope off and says so.
 	msg, once := peel(evt.Message)
 	once = once || evt.IsViewOnce
@@ -72,11 +84,12 @@ func (c *Client) transcribes(msg *waE2E.Message, once bool) bool {
 // other message that could not be read, whatsmeow asks for it again, and it
 // arrives as an ordinary message if that works.
 func (c *Client) onUnavailable(ctx context.Context, evt *events.UndecryptableMessage) {
-	if !evt.IsUnavailable || evt.UnavailableType != events.UnavailableTypeViewOnce {
-		return
-	}
 	chatJID := evt.Info.Chat.ToNonAD().String()
 	if evt.Info.ID == "" || isNotAConversation(chatJID) {
+		return
+	}
+	if !evt.IsUnavailable || evt.UnavailableType != events.UnavailableTypeViewOnce {
+		_ = c.st.RecordGap(ctx, chatJID, evt.Info.ID)
 		return
 	}
 	sender := ""
@@ -133,6 +146,9 @@ func (c *Client) onHistorySync(ctx context.Context, evt *events.HistorySync) {
 	c.setSyncing(true)
 	defer c.setSyncing(false)
 
+	for _, pair := range evt.Data.GetPhoneNumberToLidMappings() {
+		_ = c.st.ObserveLink(ctx, pair.GetPnJID(), pair.GetLidJID())
+	}
 	own := c.ownJID()
 	for _, conv := range evt.Data.GetConversations() {
 		chatJID, err := types.ParseJID(conv.GetID())
@@ -140,10 +156,23 @@ func (c *Client) onHistorySync(ctx context.Context, evt *events.HistorySync) {
 			continue
 		}
 		chatJID = chatJID.ToNonAD()
+		if chatJID.Server == types.LegacyUserServer {
+			chatJID.Server = types.DefaultUserServer
+		}
 		if isNotAConversation(chatJID.String()) {
 			continue
 		}
 
+		jid := chatJID.String()
+		if conv.GetPnJID() != "" {
+			_ = c.st.ObserveLink(ctx, jid, conv.GetPnJID())
+		}
+		if conv.GetLidJID() != "" {
+			_ = c.st.ObserveLink(ctx, jid, conv.GetLidJID())
+		}
+		if conv.EndOfHistoryTransferType != nil {
+			_ = c.st.RecordBoundary(ctx, jid, conv.GetEndOfHistoryTransferType() != waHistorySync.Conversation_COMPLETE_AND_NO_MORE_MESSAGE_REMAIN_ON_PRIMARY)
+		}
 		var newest time.Time
 		for _, hm := range conv.GetMessages() {
 			wm := hm.GetMessage()
@@ -157,6 +186,20 @@ func (c *Client) onHistorySync(ctx context.Context, evt *events.HistorySync) {
 				c.notePushName(ctx, info)
 			}
 			c.recordHistoryVotes(ctx, chatJID, wm, own)
+			for _, r := range wm.GetReactions() {
+				k := r.GetKey()
+				if k == nil || info.ID == "" {
+					continue
+				}
+				sender := keySender(chatJID, k.GetFromMe(), k.GetParticipant(), own)
+				if sender == "" {
+					continue
+				}
+				_ = c.st.SetReaction(ctx, store.StoredReaction{
+					Reaction: store.Reaction{Emoji: r.GetText(), SenderJID: sender, IsFromMe: k.GetFromMe()},
+					ChatJID:  jid, TargetID: info.ID, At: whenMS(r.GetSenderTimestampMS(), info.Timestamp),
+				})
+			}
 			if result == stored && info.Timestamp.After(newest) {
 				newest = info.Timestamp
 			}
@@ -225,6 +268,7 @@ func (c *Client) record(ctx context.Context, info types.MessageInfo, msg *waE2E.
 	if msg == nil || isNotAConversation(chatJID) {
 		return ignored
 	}
+	_ = c.st.ResolveGap(ctx, chatJID, info.ID)
 	sender := ""
 	if !info.Sender.IsEmpty() {
 		sender = info.Sender.ToNonAD().String()
@@ -233,7 +277,12 @@ func (c *Client) record(ctx context.Context, info types.MessageInfo, msg *waE2E.
 	if pm := msg.GetProtocolMessage(); pm != nil {
 		switch pm.GetType() {
 		case waE2E.ProtocolMessage_REVOKE:
-			c.deleteMessage(ctx, chatJID, pm.GetKey().GetID(), info.Timestamp)
+			// Both addresses need tombstones even if the original is still in flight.
+			id := pm.GetKey().GetID()
+			c.deleteMessage(ctx, chatJID, id, info.Timestamp)
+			if other, _ := c.st.LinkedChat(ctx, chatJID); other != "" {
+				c.deleteMessage(ctx, other, id, info.Timestamp)
+			}
 			return changed
 		case waE2E.ProtocolMessage_MESSAGE_EDIT:
 			edited := unwrap(pm.GetEditedMessage())
@@ -244,8 +293,12 @@ func (c *Client) record(ctx context.Context, info types.MessageInfo, msg *waE2E.
 			if !info.SenderAlt.IsEmpty() {
 				alt = info.SenderAlt.ToNonAD().String()
 			}
+			target := c.st.TargetChat(ctx, chatJID, pm.GetKey().GetID())
+			if target != chatJID && sender == chatJID {
+				alt = target
+			}
 			_ = c.st.ApplyEdit(ctx, store.Edit{
-				ChatJID:      chatJID,
+				ChatJID:      target,
 				ID:           pm.GetKey().GetID(),
 				SenderJID:    sender,
 				AltSenderJID: alt,
@@ -267,9 +320,19 @@ func (c *Client) record(ctx context.Context, info types.MessageInfo, msg *waE2E.
 		if r.GetKey().GetID() == "" {
 			return ignored
 		}
+		target := c.st.TargetChat(ctx, chatJID, r.GetKey().GetID())
+		if info.IsFromMe {
+			// Match the account JID used by attached history reactions, even
+			// when a live update comes from this account's LID.
+			if own := c.ownJID(); !own.IsEmpty() {
+				sender = own.String()
+			}
+		} else if sender == chatJID {
+			sender = target
+		}
 		_ = c.st.SetReaction(ctx, store.StoredReaction{
 			Reaction: store.Reaction{Emoji: r.GetText(), SenderJID: sender, IsFromMe: info.IsFromMe},
-			ChatJID:  chatJID,
+			ChatJID:  target,
 			TargetID: r.GetKey().GetID(),
 			At:       whenMS(r.GetSenderTimestampMS(), info.Timestamp),
 		})
@@ -281,7 +344,7 @@ func (c *Client) record(ctx context.Context, info types.MessageInfo, msg *waE2E.
 	}
 	if add := msg.GetPollAddOptionMessage(); add != nil {
 		if id := add.GetPollCreationMessageKey().GetID(); id != "" {
-			_ = c.st.AddPollOption(ctx, chatJID, id, add.GetAddOption().GetOptionName())
+			_ = c.st.AddPollOption(ctx, c.st.TargetChat(ctx, chatJID, id), id, add.GetAddOption().GetOptionName())
 			return changed
 		}
 		return ignored
@@ -341,7 +404,7 @@ func (c *Client) recordVote(ctx context.Context, info types.MessageInfo, msg *wa
 		return ignored
 	}
 	_ = c.st.SetPollVote(ctx, store.PollVote{
-		ChatJID:  chatJID,
+		ChatJID:  c.st.TargetChat(ctx, chatJID, pollID),
 		PollID:   pollID,
 		VoterJID: sender,
 		IsFromMe: info.IsFromMe,

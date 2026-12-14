@@ -116,7 +116,7 @@ func (s *Store) attachMentions(ctx context.Context, msgs []Message) error {
 	if len(jids) == 0 {
 		return nil
 	}
-	names, err := s.contactNames(ctx, jids)
+	names, err := s.ContactNames(ctx, jids)
 	if err != nil {
 		return err
 	}
@@ -136,9 +136,12 @@ func (s *Store) attachMentions(ctx context.Context, msgs []Message) error {
 	return nil
 }
 
-// contactNames looks up the best known name for each JID.
-func (s *Store) contactNames(ctx context.Context, jids []string) (map[string]string, error) {
+// ContactNames looks up the best known name for each JID.
+func (s *Store) ContactNames(ctx context.Context, jids []string) (map[string]string, error) {
 	names := make(map[string]string, len(jids))
+	if len(jids) == 0 {
+		return names, nil
+	}
 	args := make([]any, len(jids))
 	for i, j := range jids {
 		args[i] = j

@@ -48,14 +48,16 @@ type Client struct {
 	stt transcribe.Transcriber
 
 	// dataDir is where downloaded attachments are written.
-	dataDir string
+	dataDir      string
+	publishMedia sync.Mutex
 
 	// decryptVote reads a poll vote. whatsmeow's, swapped in tests.
 	decryptVote func(context.Context, *events.Message) (*waE2E.PollVoteMessage, error)
 
-	mu        sync.RWMutex
-	connected bool
-	syncing   bool
+	mu            sync.RWMutex
+	connected     bool
+	authenticated chan struct{}
+	syncing       bool
 }
 
 // Options configures a client.
@@ -140,20 +142,31 @@ func New(ctx context.Context, opts Options) (*Client, error) {
 	}
 
 	c := &Client{
-		wm:      whatsmeow.NewClient(device, logger),
-		st:      opts.Store,
-		out:     out,
-		stt:     opts.Transcriber,
-		dataDir: opts.DataDir,
+		wm:            whatsmeow.NewClient(device, logger),
+		authenticated: make(chan struct{}, 1),
+		st:            opts.Store,
+		out:           out,
+		stt:           opts.Transcriber,
+		dataDir:       opts.DataDir,
 	}
 	c.decryptVote = c.wm.DecryptPollVote
 	c.wm.AddEventHandler(c.handleEvent)
 	return c, nil
 }
 
-// Connect links the device, showing a QR code if this is a first pairing, and
-// blocks until the connection is established or ctx is canceled.
+// Connect starts the connection and handles QR acceptance on first pairing.
+// The login command also waits for authentication before exiting.
 func (c *Client) Connect(ctx context.Context) error {
+	// A stale Web revision can cause a 405 before WhatsApp issues a QR.
+	// Use the public revision when available, with a bounded fallback to
+	// the one bundled with whatsmeow. This process owns just one client.
+	versionCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	latest, err := whatsmeow.GetLatestVersion(versionCtx, nil)
+	cancel()
+	if err == nil && waStore.GetWAVersion().LessThan(*latest) {
+		waStore.SetWAVersion(*latest)
+	}
+
 	if c.wm.Store.ID != nil {
 		// Already paired. Reconnect using the stored session.
 		if err := c.wm.Connect(); err != nil {
@@ -170,6 +183,10 @@ func (c *Client) Connect(ctx context.Context) error {
 		return fmt.Errorf("connect: %w", err)
 	}
 
+	return c.waitForPairing(ctx, qrChan)
+}
+
+func (c *Client) waitForPairing(ctx context.Context, qrChan <-chan whatsmeow.QRChannelItem) error {
 	for evt := range qrChan {
 		switch evt.Event {
 		case "code":
@@ -186,16 +203,9 @@ func (c *Client) Connect(ctx context.Context) error {
 			// lands. Returning here killed the process mid-handshake, so the
 			// phone dropped the device and the local row went stale.
 			fmt.Fprintln(c.out, "\nCode accepted. Finishing the handshake, this takes a few seconds.")
-			select {
-			case <-time.After(15 * time.Second):
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-			if c.wm.Store.ID == nil {
-				return fmt.Errorf("handshake did not complete, run the command again")
-			}
-			fmt.Fprintf(c.out, "Linked as %s.\nIt will now appear under Linked Devices on your phone.\n", c.wm.Store.ID.String())
 			return nil
+		case "err-client-outdated", "err-unexpected-state":
+			return fmt.Errorf("pairing failed: %s", evt.Event)
 		case "timeout":
 			return fmt.Errorf("pairing timed out, run the command again")
 		default:
@@ -204,7 +214,30 @@ func (c *Client) Connect(ctx context.Context) error {
 			}
 		}
 	}
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return fmt.Errorf("pairing ended before the device was linked")
+}
+
+// WaitForAuthentication waits for the post-login Connected event. The
+// session store already has an ID while the handshake is still underway.
+func (c *Client) WaitForAuthentication(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	for {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("WhatsApp authentication did not complete: %w", ctx.Err())
+		case <-c.authenticated:
+			c.mu.RLock()
+			ready := c.connected
+			c.mu.RUnlock()
+			if ready {
+				return nil
+			}
+		}
+	}
 }
 
 // Disconnect closes the connection.
@@ -289,6 +322,12 @@ func (c *Client) handleEvent(evt any) {
 func (c *Client) setConnected(v bool) {
 	c.mu.Lock()
 	c.connected = v
+	if v {
+		select {
+		case c.authenticated <- struct{}{}:
+		default:
+		}
+	}
 	c.mu.Unlock()
 }
 

@@ -52,8 +52,8 @@ func (s *Store) ApplyEdit(ctx context.Context, e Edit) error {
 		at = 1 // edited_at > 0 is what marks a row edited
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO messages (id, chat_jid, sender_jid, content, timestamp, is_from_me, msg_type, edited_at, mentions)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO messages (id, chat_jid, sender_jid, content, timestamp, is_from_me, msg_type, edited_at, mentions, pending_edit)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
 		ON CONFLICT(chat_jid, id) DO UPDATE SET
 			content   = excluded.content,
 			mentions  = excluded.mentions,
@@ -89,7 +89,7 @@ func (s *Store) MarkDeleted(ctx context.Context, chatJID, id string, at time.Tim
 		INSERT INTO messages (id, chat_jid, timestamp, deleted)
 		VALUES (?, ?, ?, 1)
 		ON CONFLICT(chat_jid, id) DO UPDATE SET
-			deleted = 1, content = '', transcript = '', quoted_id = '', mentions = '', poll_options = '',
+			deleted = 1, pending_edit = 0, content = '', transcript = '', quoted_id = '', mentions = '', poll_options = '',
 			media_type = '', filename = '', media_url = '', media_key = NULL,
 			file_sha256 = NULL, file_enc_sha256 = NULL, file_length = 0, media_path = ''`,
 		id, chatJID, at.Unix())
