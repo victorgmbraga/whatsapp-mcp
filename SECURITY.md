@@ -66,14 +66,16 @@ An allowed group still exposes its participants and their names.
 
 The server listens on loopback only. A listen address that is not a loopback
 IP or `localhost` is refused at startup, so nothing reaches it from the
-network, and the SDK's DNS rebinding protection stays on.
+network, and loopback `Host` header DNS rebinding protection applies across
+every HTTP route (`/`, `/media/{ticket}`, and `/healthz`).
 
 Loopback is shared by every user on the machine, so a bearer token is still
 mandatory. It is read from a file, never a flag, because every user can see a
-process's arguments in `ps`. A token file readable by all users, or shorter
-than 32 characters, is refused. `deploy/install.sh` keeps it at
-`/etc/whatsapp-mcp/token`, owned by root and readable by the agent's group,
-and hands the service a private copy with systemd's `LoadCredential`.
+process's arguments in `ps`. A token file readable or writable by other users,
+a directory, oversized, or shorter than 32 characters is refused.
+`deploy/install.sh` keeps it at `/etc/whatsapp-mcp/token`, owned by root and
+readable by the agent's group, and hands the service a private copy with
+systemd's `LoadCredential`.
 
 Tokens are compared in constant time, and the `Bearer` scheme is required, so
 a bare token is rejected.
@@ -106,7 +108,9 @@ its model, and that conversation goes to whoever runs the model.
 the published `SHA256SUMS`. The unit runs with no capabilities and
 `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`,
 `PrivateDevices`, `ProtectProc=invisible`, one writable path, restricted
-namespaces and address families, a 077 umask and a memory cap.
+namespaces, realtime and syscalls (`@system-service`), `MemoryDenyWriteExecute`
+(unless local Python whisper is enabled), restricted address families, a 077
+umask and a memory cap.
 
 The session database is a live credential for the WhatsApp account. Anyone
 with root on this server can act as it. Treat the server accordingly.

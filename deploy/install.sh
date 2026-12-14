@@ -102,7 +102,7 @@ validate_options() {
   local user_re='^[a-zA-Z0-9._-]+$'
   local lang_re='^[a-zA-Z]{2,3}(-[a-zA-Z0-9]+)?$'
   local model_re='^[a-zA-Z0-9._:/-]+$'
-  local cache_re='^0$|^[1-9][0-9]*([KMGTkmgt][iI]?[bB]?)?$'
+  local cache_re='^[0-9]+([bB]|[KMGTkmgt][iI]?[bB]?)?$'
   local version_re='^[a-zA-Z0-9._+-]+$'
 
   if [[ ! $PORT =~ $port_re ]] || (( PORT < 1 || PORT > 65535 )); then
@@ -150,6 +150,9 @@ CONF
 }
 
 load_install_conf "$INSTALL_CONF"
+PREV_TRANSCRIBE=$TRANSCRIBE
+MODEL_SET=0
+LANG_SET=0
 
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -159,8 +162,8 @@ while [[ $# -gt 0 ]]; do
         --port) PORT=$2 ;;
         --client-user) CLIENT_USER=$2 ;;
         --transcribe) TRANSCRIBE=$2 ;;
-        --lang) LANG_HINT=$2 ;;
-        --model) MODEL=$2 ;;
+        --lang) LANG_HINT=$2; LANG_SET=1 ;;
+        --model) MODEL=$2; MODEL_SET=1 ;;
         --media-cache-max) MEDIA_CACHE_MAX=$2 ;;
         --version) VERSION=$2 ;;
         --binary) LOCAL_BINARY=$2 ;;
@@ -170,6 +173,16 @@ while [[ $# -gt 0 ]]; do
     *) fail "unknown argument: $1" ;;
   esac
 done
+
+# Switching transcription providers must not carry over an incompatible model
+# name from the previous provider (for example, local "small" into groq).
+if [[ $TRANSCRIBE != "$PREV_TRANSCRIBE" && $MODEL_SET -eq 0 ]]; then
+  MODEL=""
+fi
+if [[ $TRANSCRIBE == off ]]; then
+  if [[ $MODEL_SET -eq 0 ]]; then MODEL=""; fi
+  if [[ $LANG_SET -eq 0 ]]; then LANG_HINT=""; fi
+fi
 
 validate_options
 
@@ -238,6 +251,7 @@ chmod 0600 "$ENV_FILE"
 
 EXTRA_ARGS=""
 EXTRA_ENV=""
+EXTRA_HARDENING="MemoryDenyWriteExecute=true"
 MEMORY_MAX=512M
 case $TRANSCRIBE in
   groq)
@@ -252,10 +266,12 @@ case $TRANSCRIBE in
     # whisper downloads its model into $XDG_CACHE_HOME/whisper on first use,
     # and the only writable place this service has is its data directory.
     EXTRA_ENV="Environment=HOME=${DATA_DIR} XDG_CACHE_HOME=${DATA_DIR}/cache"
+    # Python/PyTorch ctypes and JIT paths may require writable+executable pages.
+    EXTRA_HARDENING=""
     MEMORY_MAX=4G
     ;;
 esac
-if [[ -n $LANG_HINT ]]; then
+if [[ $TRANSCRIBE != off && -n $LANG_HINT ]]; then
   EXTRA_ARGS="${EXTRA_ARGS:+${EXTRA_ARGS} }--transcribe-lang ${LANG_HINT}"
 fi
 
@@ -298,10 +314,14 @@ ProtectHostname=true
 RestrictNamespaces=true
 RestrictSUIDSGID=true
 LockPersonality=true
+RestrictRealtime=true
 SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+${EXTRA_HARDENING}
 RestrictAddressFamilies=AF_INET AF_INET6
 MemoryMax=${MEMORY_MAX}
-TimeoutStopSec=15
+TimeoutStopSec=30
 
 [Install]
 WantedBy=multi-user.target

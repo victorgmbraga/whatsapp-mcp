@@ -8,6 +8,60 @@
 
 ## Unreleased
 
+### Search, tools, and voice notes
+
+- Added `around_message_id` and `from_me` filters to `list_messages`, allowed
+  `from_me` on its own in `search_messages`, and added double-quoted exact
+  phrase search (`"exact phrase"`) to `search_messages`.
+- Added `offset` / `next_offset` pagination to `search_contacts`, added clear
+  pagination guidance to `list_chats` and `search_contacts` notes when
+  `has_more` is true, resolved `@`-mentions inside `quoted_text`, and counted
+  linked PN/LID chats once in `session_status`.
+- Allowed `download_media` to resolve attachments across verified PN/LID pairs
+  within the chat allowlist, deduplicated concurrent downloads of the same
+  attachment, surfaced clear errors for expired media (HTTP 404/410), and
+  bounded cached filenames safely under Linux path limits.
+- Persisted pending PTT voice note transcriptions across restarts, surfaced the
+  latest transcription error in `session_status`, classified truncated response
+  reads as retryable, and terminated local `whisper` subprocess groups cleanly
+  on timeout or shutdown.
+
+### Ingestion, reliability, and performance
+
+- Unwrapped additional WhatsApp message envelopes during history sync
+  (`GroupMentionedMessage`, `SpoilerMessage`, `BotForwardedMessage`,
+  `AudioStickerMessage`, `LimitSharingMessage`, `QuestionMessage`,
+  `QuestionReplyMessage`), handled `REVOKE`, `CIPHERTEXT` and `VIEWED_ONCE`
+  history stubs, preserved conversation timestamps and `DisplayName` fallbacks,
+  formatted `ProductMessage`, `OrderMessage` and `CommentMessage` bodies, and
+  ignored non-conversational control messages (`PinInChat`, `KeepInChat`,
+  `MessageHistoryNotice`, `Placeholder`, `StickerSyncRmr`).
+- Fixed PN/LID consistency for poll votes, group edits, attached history
+  reactions/votes, own account `(ID, LID)` links, `events.Contact` links and
+  first-name fallbacks, and mirrored `DeleteForMe` removals from other devices.
+- Handled `ConnectFailure`, `ManualLoginReconnect`, `PermanentDisconnect`,
+  `OfflineSyncPreview`/`Completed`, and stalled `KeepAliveTimeout` recovery;
+  kept `sync_progress` monotonic during overlapping batches; logged ingestion
+  and download failures to stderr.
+- Added partial SQLite indexes for media eviction, `media_type` filters, and
+  pending transcriptions; pre-folded chat/contact search queries in Go; tracked
+  media cache bytes in memory to avoid scanning disk on every download; and
+  wired `PRAGMA optimize` and connection-level `synchronous=NORMAL`.
+
+### Security and deployment
+
+- Wired `http.Server.BaseContext` so shutdown unblocks open MCP SSE streams
+  immediately, coordinated `HistorySync` drain cancellation before closing
+  SQLite, and extended loopback `Host` DNS rebinding protection to `/healthz`
+  and `/media/{ticket}`.
+- Rejected world-writable, directory, or oversized token files, and strengthened
+  the AST read-only guard to track renamed client fields, helper returns,
+  chained aliases, embedded clients, and `appstate` imports.
+- Fixed `deploy/install.sh` to reset saved `--model` when switching
+  `--transcribe` providers, omit `--transcribe-lang` when transcription is off,
+  accept `B`-suffixed `--media-cache-max` values, raise `TimeoutStopSec` to
+  `30`, and tighten systemd hardening.
+
 ---
 
 ## 1.6.0
