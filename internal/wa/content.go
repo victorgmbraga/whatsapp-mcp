@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
-	"go.mau.fi/whatsmeow/types"
 )
 
 // Polls, events, and the buttons, lists and templates businesses send, turned
@@ -331,11 +330,11 @@ func mentionsOf(ci *waE2E.ContextInfo) []string {
 	var out []string
 	seen := map[string]bool{}
 	for _, s := range ci.GetMentionedJID() {
-		jid, err := types.ParseJID(s)
-		if err != nil || jid.User == "" {
+		jid := normalizeJID(s)
+		if jid.IsEmpty() {
 			continue
 		}
-		s = jid.ToNonAD().String()
+		s = jid.String()
 		if !seen[s] {
 			seen[s] = true
 			out = append(out, s)
@@ -449,4 +448,48 @@ func groupInviteText(m *waE2E.GroupInviteMessage) string {
 		return ""
 	}
 	return lines("[group invite]", m.GetGroupName(), m.GetCaption())
+}
+
+func formatAmount1000(amount1000 int64, currency string) string {
+	if amount1000 <= 0 {
+		return ""
+	}
+	whole := amount1000 / 1000
+	frac := (amount1000 % 1000) / 10
+	val := fmt.Sprintf("%d.%02d", whole, frac)
+	if c := strings.TrimSpace(currency); c != "" {
+		return c + " " + val
+	}
+	return val
+}
+
+func productText(m *waE2E.ProductMessage) string {
+	if m == nil {
+		return ""
+	}
+	p := m.GetProduct()
+	cat := m.GetCatalog()
+	title := firstNonEmpty(p.GetTitle(), cat.GetTitle())
+	desc := firstNonEmpty(p.GetDescription(), cat.GetDescription())
+	price := formatAmount1000(p.GetSalePriceAmount1000(), p.GetCurrencyCode())
+	if price == "" {
+		price = formatAmount1000(p.GetPriceAmount1000(), p.GetCurrencyCode())
+	}
+	return lines("[product]", title, price, desc, p.GetURL(), m.GetBody(), m.GetFooter())
+}
+
+func orderText(m *waE2E.OrderMessage) string {
+	if m == nil {
+		return ""
+	}
+	items := ""
+	if n := m.GetItemCount(); n > 0 {
+		if n == 1 {
+			items = "1 item"
+		} else {
+			items = fmt.Sprintf("%d items", n)
+		}
+	}
+	total := formatAmount1000(m.GetTotalAmount1000(), m.GetTotalCurrencyCode())
+	return lines("[order]", m.GetOrderTitle(), items, total, m.GetMessage())
 }

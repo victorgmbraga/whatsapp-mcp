@@ -69,6 +69,10 @@ func (c *Client) onMessage(ctx context.Context, evt *events.Message) {
 	c.noteChat(ctx, evt.Info)
 
 	if c.transcribes(msg, once) {
+		chatJID := evt.Info.Chat.ToNonAD().String()
+		if err := c.st.MarkTranscriptionPending(ctx, chatJID, evt.Info.ID); err != nil {
+			c.printf("transcription: mark pending %s: %v\n", evt.Info.ID, err)
+		}
 		c.enqueueVoiceNote(evt.Info, msg.GetAudioMessage())
 	}
 }
@@ -172,7 +176,7 @@ func (c *Client) onHistorySync(ctx context.Context, evt *events.HistorySync) {
 	pushnames := evt.Data.GetPushnames()
 	inlineContacts := evt.Data.GetInlineContacts()
 	if len(mappings) > 0 || len(pushnames) > 0 || len(inlineContacts) > 0 {
-		_ = c.st.Batch(ctx, func(st *store.Store) error {
+		if err := c.st.Batch(ctx, func(st *store.Store) error {
 			for _, pair := range mappings {
 				_ = st.ObserveLink(ctx, pair.GetPnJID(), pair.GetLidJID())
 			}
@@ -202,7 +206,9 @@ func (c *Client) onHistorySync(ctx context.Context, evt *events.HistorySync) {
 				}
 			}
 			return nil
-		})
+		}); err != nil {
+			c.printf("history sync metadata batch error: %v\n", err)
+		}
 	}
 
 	own := c.ownJID()
@@ -215,6 +221,11 @@ func (c *Client) onHistorySync(ctx context.Context, evt *events.HistorySync) {
 		jid := chatJID.String()
 		msgs := conv.GetMessages()
 		var newest time.Time
+		if ts := conv.GetLastMsgTimestamp(); ts > 0 {
+			newest = time.Unix(int64(ts), 0)
+		} else if ts := conv.GetConversationTimestamp(); ts > 0 {
+			newest = time.Unix(int64(ts), 0)
+		}
 
 		recordConvMeta := func(st *store.Store) {
 			if conv.GetPnJID() != "" {
@@ -230,18 +241,20 @@ func (c *Client) onHistorySync(ctx context.Context, evt *events.HistorySync) {
 		upsertConvChat := func(st *store.Store) {
 			_ = st.UpsertChat(ctx, store.Chat{
 				JID:      jid,
-				Name:     conv.GetName(),
+				Name:     firstNonEmpty(conv.GetName(), conv.GetDisplayName()),
 				IsGroup:  chatJID.Server == types.GroupServer,
 				LastSeen: nonZeroUnixTime(newest),
 			})
 		}
 
 		if len(msgs) == 0 {
-			_ = c.st.Batch(ctx, func(st *store.Store) error {
+			if err := c.st.Batch(ctx, func(st *store.Store) error {
 				recordConvMeta(st)
 				upsertConvChat(st)
 				return nil
-			})
+			}); err != nil {
+				c.printf("history sync chat %s error: %v\n", jid, err)
+			}
 			continue
 		}
 
@@ -249,7 +262,7 @@ func (c *Client) onHistorySync(ctx context.Context, evt *events.HistorySync) {
 			end := min(start+historyBatchSize, len(msgs))
 			isFirst := start == 0
 			isLast := end == len(msgs)
-			_ = c.st.Batch(ctx, func(st *store.Store) error {
+			if err := c.st.Batch(ctx, func(st *store.Store) error {
 				if isFirst {
 					recordConvMeta(st)
 				}
@@ -259,6 +272,12 @@ func (c *Client) onHistorySync(ctx context.Context, evt *events.HistorySync) {
 						continue
 					}
 					info := historyInfo(chatJID, wm, own)
+					if wm.GetMessage() == nil {
+						if c.recordHistoryStubWith(ctx, st, info, wm) == stored && info.Timestamp.After(newest) {
+							newest = info.Timestamp
+						}
+						continue
+					}
 					msg, once := peel(wm.GetMessage())
 					result := c.recordWith(ctx, st, info, msg, once)
 					if result != ignored {
@@ -274,10 +293,16 @@ func (c *Client) onHistorySync(ctx context.Context, evt *events.HistorySync) {
 						if sender == "" {
 							continue
 						}
-						_ = st.SetReaction(ctx, store.StoredReaction{
+						target := st.TargetChat(ctx, jid, info.ID)
+						if !k.GetFromMe() && sender == jid {
+							sender = target
+						}
+						if err := st.SetReaction(ctx, store.StoredReaction{
 							Reaction: store.Reaction{Emoji: r.GetText(), SenderJID: sender, IsFromMe: k.GetFromMe()},
-							ChatJID:  jid, TargetID: info.ID, At: whenMS(r.GetSenderTimestampMS(), info.Timestamp),
-						})
+							ChatJID:  target, TargetID: info.ID, At: whenMS(r.GetSenderTimestampMS(), info.Timestamp),
+						}); err != nil {
+							c.printf("history sync reaction %s error: %v\n", info.ID, err)
+						}
 					}
 					if result == stored && info.Timestamp.After(newest) {
 						newest = info.Timestamp
@@ -287,8 +312,58 @@ func (c *Client) onHistorySync(ctx context.Context, evt *events.HistorySync) {
 					upsertConvChat(st)
 				}
 				return nil
-			})
+			}); err != nil {
+				c.printf("history sync batch %s [%d:%d] error: %v\n", jid, start, end, err)
+			}
 		}
+	}
+}
+
+// recordHistoryStubWith handles WebMessageInfo rows whose Message protobuf is
+// absent and whose meaning is carried by MessageStubType.
+func (c *Client) recordHistoryStubWith(ctx context.Context, st *store.Store, info types.MessageInfo, wm *waWeb.WebMessageInfo) outcome {
+	chatJID := info.Chat.ToNonAD().String()
+	if info.ID == "" || isNotAConversation(chatJID) {
+		return ignored
+	}
+	switch wm.GetMessageStubType() {
+	case waWeb.WebMessageInfo_REVOKE:
+		at := info.Timestamp
+		if rev := wm.GetRevokeMessageTimestamp(); rev > 0 {
+			at = time.Unix(int64(rev), 0)
+		}
+		c.deleteMessageWith(ctx, st, chatJID, info.ID, at)
+		if other, _ := st.LinkedChat(ctx, chatJID); other != "" {
+			c.deleteMessageWith(ctx, st, other, info.ID, at)
+		}
+		return changed
+	case waWeb.WebMessageInfo_CIPHERTEXT:
+		if err := st.RecordGap(ctx, chatJID, info.ID); err != nil {
+			c.printf("history sync record gap %s: %v\n", info.ID, err)
+		}
+		return ignored
+	case waWeb.WebMessageInfo_VIEWED_ONCE:
+		sender := ""
+		if !info.Sender.IsEmpty() {
+			sender = info.Sender.ToNonAD().String()
+		}
+		if err := st.UpsertMessage(ctx, store.StoredMessage{Message: store.Message{
+			ID:        info.ID,
+			ChatJID:   chatJID,
+			SenderJID: sender,
+			Content:   "[view-once message: it can only be opened on the phone]",
+			Timestamp: info.Timestamp,
+			IsFromMe:  info.IsFromMe,
+			MsgType:   "view_once",
+			ViewOnce:  true,
+		}}); err != nil {
+			c.printf("history sync view-once stub %s: %v\n", info.ID, err)
+			return ignored
+		}
+		c.notePushNameWith(ctx, st, info)
+		return stored
+	default:
+		return ignored
 	}
 }
 
@@ -326,7 +401,7 @@ func historyInfo(chat types.JID, wm *waWeb.WebMessageInfo, own types.JID) types.
 	default:
 		sender = wm.GetKey().GetParticipant()
 	}
-	if jid, err := types.ParseJID(sender); err == nil && sender != "" {
+	if jid := normalizeJID(sender); !jid.IsEmpty() {
 		info.Sender = jid
 	}
 	return info
@@ -431,12 +506,34 @@ func (c *Client) recordWith(ctx context.Context, st *store.Store, info types.Mes
 	if msg.GetEncEventResponseMessage() != nil {
 		return ignored
 	}
+	// Non-conversational control payloads that carry no user text.
+	if msg.GetPinInChatMessage() != nil ||
+		msg.GetKeepInChatMessage() != nil ||
+		msg.GetMessageHistoryNotice() != nil ||
+		msg.GetPlaceholderMessage() != nil ||
+		msg.GetStickerSyncRmrMessage() != nil {
+		return ignored
+	}
 
 	if isControl(msg) {
 		return ignored
 	}
 
+	// Unwrap CommentMessage (community thread replies) while keeping the target
+	// message key as a reply reference when no explicit quote is set.
+	commentTargetID := ""
+	if cm := msg.GetCommentMessage(); cm != nil && cm.GetMessage() != nil {
+		commentTargetID = cm.GetTargetMessageKey().GetID()
+		var cmOnce bool
+		msg, cmOnce = peel(cm.GetMessage())
+		once = once || cmOnce
+	}
+
 	ci := contextInfoOf(msg)
+	quotedID := ci.GetStanzaID()
+	if quotedID == "" {
+		quotedID = commentTargetID
+	}
 	sm := store.StoredMessage{
 		Message: store.Message{
 			ID:        info.ID,
@@ -446,7 +543,7 @@ func (c *Client) recordWith(ctx context.Context, st *store.Store, info types.Mes
 			Timestamp: info.Timestamp,
 			IsFromMe:  info.IsFromMe,
 			MsgType:   messageType(msg),
-			QuotedID:  ci.GetStanzaID(),
+			QuotedID:  quotedID,
 		},
 		QuotedFallback: quotedFallbackText(ci),
 		MentionJIDs:    mentionsOf(ci),
@@ -460,6 +557,7 @@ func (c *Client) recordWith(ctx context.Context, st *store.Store, info types.Mes
 		fillMedia(&sm, msg)
 	}
 	if err := st.UpsertMessage(ctx, sm); err != nil {
+		c.printf("upsert message %s in %s: %v\n", info.ID, chatJID, err)
 		return ignored
 	}
 	return stored
@@ -565,14 +663,26 @@ func (c *Client) recordVoteWith(ctx context.Context, st *store.Store, info types
 	if err != nil {
 		return ignored
 	}
-	_ = st.SetPollVote(ctx, store.PollVote{
-		ChatJID:  st.TargetChat(ctx, chatJID, pollID),
+	target := st.TargetChat(ctx, chatJID, pollID)
+	if info.IsFromMe {
+		// Match the account JID used by history votes, even when a live update
+		// comes from this account's LID.
+		if own := c.ownJID(); !own.IsEmpty() {
+			sender = own.String()
+		}
+	} else if sender == chatJID {
+		sender = target
+	}
+	if err := st.SetPollVote(ctx, store.PollVote{
+		ChatJID:  target,
 		PollID:   pollID,
 		VoterJID: sender,
 		IsFromMe: info.IsFromMe,
 		Options:  vote.GetSelectedOptions(),
 		At:       whenMS(pu.GetSenderTimestampMS(), info.Timestamp),
-	})
+	}); err != nil {
+		c.printf("record poll vote %s: %v\n", pollID, err)
+	}
 	return changed
 }
 
@@ -584,24 +694,31 @@ func (c *Client) recordHistoryVotes(ctx context.Context, chat types.JID, wm *waW
 
 func (c *Client) recordHistoryVotesWith(ctx context.Context, st *store.Store, chat types.JID, wm *waWeb.WebMessageInfo, own types.JID) {
 	pollID := wm.GetKey().GetID()
+	chatJID := chat.String()
 	for _, pu := range wm.GetPollUpdates() {
 		k := pu.GetPollUpdateMessageKey()
 		voter := keySender(chat, k.GetFromMe(), k.GetParticipant(), own)
 		if voter == "" || pollID == "" {
 			continue
 		}
+		target := st.TargetChat(ctx, chatJID, pollID)
+		if !k.GetFromMe() && voter == chatJID {
+			voter = target
+		}
 		ms := pu.GetSenderTimestampMS()
 		if ms <= 0 {
 			ms = pu.GetServerTimestampMS()
 		}
-		_ = st.SetPollVote(ctx, store.PollVote{
-			ChatJID:  chat.String(),
+		if err := st.SetPollVote(ctx, store.PollVote{
+			ChatJID:  target,
 			PollID:   pollID,
 			VoterJID: voter,
 			IsFromMe: k.GetFromMe(),
 			Options:  pu.GetVote().GetSelectedOptions(),
 			At:       whenMS(ms, time.Unix(int64(wm.GetMessageTimestamp()), 0)),
-		})
+		}); err != nil {
+			c.printf("history sync poll vote %s: %v\n", pollID, err)
+		}
 	}
 }
 
@@ -616,16 +733,16 @@ func keySender(chat types.JID, fromMe bool, participant string, own types.JID) s
 	case chat.Server == types.DefaultUserServer || chat.Server == types.HiddenUserServer:
 		jid = chat
 	default:
-		parsed, err := types.ParseJID(participant)
-		if err != nil {
-			return ""
-		}
-		jid = parsed
+		jid = normalizeJID(participant)
 	}
 	if jid.IsEmpty() || jid.User == "" {
 		return ""
 	}
-	return jid.ToNonAD().String()
+	jid = jid.ToNonAD()
+	if jid.Server == types.LegacyUserServer {
+		jid.Server = types.DefaultUserServer
+	}
+	return jid.String()
 }
 
 // deleteMessage applies a deletion for everyone, including removing the
@@ -730,6 +847,14 @@ func peel(msg *waE2E.Message) (*waE2E.Message, bool) {
 			inner, once = msg.GetViewOnceMessageV2Extension().GetMessage(), true
 		case msg.GetBotInvokeMessage().GetMessage() != nil:
 			inner = msg.GetBotInvokeMessage().GetMessage()
+		case msg.GetBotForwardedMessage().GetMessage() != nil:
+			inner = msg.GetBotForwardedMessage().GetMessage()
+		case msg.GetGroupMentionedMessage().GetMessage() != nil:
+			inner = msg.GetGroupMentionedMessage().GetMessage()
+		case msg.GetSpoilerMessage().GetMessage() != nil:
+			inner = msg.GetSpoilerMessage().GetMessage()
+		case msg.GetAudioStickerMessage().GetMessage() != nil:
+			inner = msg.GetAudioStickerMessage().GetMessage()
 		case msg.GetLottieStickerMessage().GetMessage() != nil:
 			inner = msg.GetLottieStickerMessage().GetMessage()
 		case msg.GetDocumentWithCaptionMessage().GetMessage() != nil:
@@ -738,6 +863,12 @@ func peel(msg *waE2E.Message) (*waE2E.Message, bool) {
 			inner = msg.GetEditedMessage().GetMessage()
 		case msg.GetAssociatedChildMessage().GetMessage() != nil:
 			inner = msg.GetAssociatedChildMessage().GetMessage()
+		case msg.GetLimitSharingMessage().GetMessage() != nil:
+			inner = msg.GetLimitSharingMessage().GetMessage()
+		case msg.GetQuestionMessage().GetMessage() != nil:
+			inner = msg.GetQuestionMessage().GetMessage()
+		case msg.GetQuestionReplyMessage().GetMessage() != nil:
+			inner = msg.GetQuestionReplyMessage().GetMessage()
 		}
 		if inner == nil {
 			return msg, once
