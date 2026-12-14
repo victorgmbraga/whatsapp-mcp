@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -20,9 +21,41 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
+
+// RetryableError marks a transient transcription failure (such as HTTP 429
+// or 5xx) that callers may safely retry after an optional delay.
+type RetryableError struct {
+	Err        error
+	RetryAfter time.Duration
+}
+
+func (e *RetryableError) Error() string {
+	if e == nil || e.Err == nil {
+		return ""
+	}
+	return e.Err.Error()
+}
+
+func (e *RetryableError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// IsRetryable reports whether err is a transient failure and returns any
+// server-requested retry delay.
+func IsRetryable(err error) (time.Duration, bool) {
+	var re *RetryableError
+	if errors.As(err, &re) && re != nil {
+		return re.RetryAfter, true
+	}
+	return 0, false
+}
 
 // Transcriber turns audio bytes into text.
 type Transcriber interface {
@@ -119,7 +152,8 @@ func (o *openAICompatible) Transcribe(ctx context.Context, audio []byte, filenam
 	req.Header.Set("Authorization", "Bearer "+o.apiKey)
 	req.Header.Set("Content-Type", contentType)
 
-	return decodeText2(httpClient.Do(req))(o.label)
+	resp, err := httpClient.Do(req)
+	return decodeText(ctx, resp, err, o.label)
 }
 
 // ── Local whisper ──
@@ -152,7 +186,7 @@ func (l *localWhisper) Transcribe(ctx context.Context, audio []byte, filename st
 		return "", err
 	}
 
-	args := []string{in, "--output_format", "txt", "--output_dir", dir}
+	args := []string{in, "--output_format", "txt", "--output_dir", dir, "--fp16", "False"}
 	if l.model != "" {
 		args = append(args, "--model", l.model)
 	}
@@ -176,10 +210,28 @@ func (l *localWhisper) Transcribe(ctx context.Context, audio []byte, filename st
 
 // ── Shared helpers ──
 
-// decodeText2 curries the (response, error) pair from Do so call sites stay one
-// line each.
-func decodeText2(resp *http.Response, err error) func(string) (string, error) {
-	return func(label string) (string, error) { return decodeText(resp, err, label) }
+const maxRetryAfter = 60 * time.Second
+
+func parseRetryAfter(v string) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(v); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		if secs >= int(maxRetryAfter/time.Second) {
+			return maxRetryAfter
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		if d := time.Until(t); d > 0 {
+			return min(d, maxRetryAfter)
+		}
+	}
+	return 0
 }
 
 func multipartAudio(audio []byte, filename, fileField string, fields map[string]string) (io.Reader, string, error) {
@@ -209,9 +261,16 @@ func multipartAudio(audio []byte, filename, fileField string, fields map[string]
 
 // decodeText reads the {"text": "..."} response and turns a failure into
 // something a person can act on.
-func decodeText(resp *http.Response, err error, label string) (string, error) {
+func decodeText(ctx context.Context, resp *http.Response, err error, label string) (string, error) {
 	if err != nil {
-		return "", fmt.Errorf("%s request failed: %w", label, err)
+		if resp != nil && resp.Body != nil {
+			resp.Body.Close()
+		}
+		wrapped := fmt.Errorf("%s request failed: %w", label, err)
+		if (ctx == nil || ctx.Err() == nil) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			return "", &RetryableError{Err: wrapped}
+		}
+		return "", wrapped
 	}
 	if resp == nil {
 		return "", fmt.Errorf("%s: no response", label)
@@ -228,11 +287,18 @@ func decodeText(resp *http.Response, err error, label string) (string, error) {
 		if len(msg) > 300 {
 			msg = msg[:300] + "..."
 		}
-		switch resp.StatusCode {
-		case http.StatusUnauthorized, http.StatusForbidden:
+		switch {
+		case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 			return "", fmt.Errorf("%s rejected the API key (%d)", label, resp.StatusCode)
-		case http.StatusTooManyRequests:
-			return "", fmt.Errorf("%s rate limit reached, try again shortly", label)
+		case resp.StatusCode == http.StatusTooManyRequests:
+			return "", &RetryableError{
+				Err:        fmt.Errorf("%s rate limit reached, try again shortly", label),
+				RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+			}
+		case resp.StatusCode >= http.StatusInternalServerError:
+			return "", &RetryableError{
+				Err: fmt.Errorf("%s returned %d: %s", label, resp.StatusCode, msg),
+			}
 		default:
 			return "", fmt.Errorf("%s returned %d: %s", label, resp.StatusCode, msg)
 		}
