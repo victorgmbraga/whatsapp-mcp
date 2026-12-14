@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -195,6 +196,14 @@ func (l *localWhisper) Transcribe(ctx context.Context, audio []byte, filename st
 	}
 
 	cmd := exec.CommandContext(ctx, l.binary, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 2 * time.Second
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -279,14 +288,15 @@ func decodeText(ctx context.Context, resp *http.Response, err error, label strin
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return "", err
+		wrapped := fmt.Errorf("%s response read failed: %w", label, err)
+		if (ctx == nil || ctx.Err() == nil) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			return "", &RetryableError{Err: wrapped}
+		}
+		return "", wrapped
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		msg := strings.TrimSpace(string(raw))
-		if len(msg) > 300 {
-			msg = msg[:300] + "..."
-		}
+		msg := truncateRunes(strings.TrimSpace(string(raw)), 300)
 		switch {
 		case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 			return "", fmt.Errorf("%s rejected the API key (%d)", label, resp.StatusCode)
@@ -311,4 +321,15 @@ func decodeText(ctx context.Context, resp *http.Response, err error, label strin
 		return "", fmt.Errorf("%s returned unreadable JSON: %w", label, err)
 	}
 	return strings.TrimSpace(out.Text), nil
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i] + "..."
+		}
+		count++
+	}
+	return s
 }
