@@ -129,7 +129,10 @@ func New(ctx context.Context, opts Options) (*Client, error) {
 	// The session database holds the linked device's Signal keys. It is
 	// credentials, so it lives 0700 alongside the message store.
 	sessionPath := filepath.Join(opts.DataDir, "session.db")
-	container, err := sqlstore.New(ctx, "sqlite", "file:"+sessionPath+"?_pragma=foreign_keys(1)", logger)
+	// Session keys can arrive concurrently during pairing. Apply the busy
+	// timeout on every SQLite connection, not only the first one in the pool.
+	const pragmas = "?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
+	container, err := sqlstore.New(ctx, "sqlite", "file:"+sessionPath+pragmas, logger)
 	if err != nil {
 		return nil, fmt.Errorf("open session store: %w", err)
 	}
