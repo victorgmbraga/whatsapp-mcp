@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -15,6 +16,7 @@ type MessageFilter struct {
 	ChatJID          string
 	SenderJID        string
 	MediaType        string
+	AroundMessageID  string
 	Since, Until     *time.Time
 	Limit, Offset    int
 	Sort             string
@@ -86,8 +88,11 @@ func (c checkpoint) encode() string {
 // ListMessages counts and reads the same snapshot. Historical pagination
 // uses a strict descending tuple, with chat and id breaking timestamp ties.
 func (s *Store) ListMessages(ctx context.Context, f MessageFilter) (MessagePage, error) {
-	if f.Newer != "" && (f.SenderJID != "" || f.MediaType != "") {
-		return MessagePage{}, fmt.Errorf("after checkpoint cannot be combined with sender or media_type filters")
+	if f.AroundMessageID != "" {
+		return s.listMessagesAround(ctx, f)
+	}
+	if f.Newer != "" && (f.SenderJID != "" || f.MediaType != "" || f.FromMe != nil) {
+		return MessagePage{}, fmt.Errorf("after checkpoint cannot be combined with sender, media_type or from_me filters")
 	}
 	h, err := s.History(ctx, f.ChatJID)
 	if err != nil {
@@ -160,7 +165,7 @@ func (s *Store) ListMessages(ctx context.Context, f MessageFilter) (MessagePage,
 		}
 		page.Checkpoint = cp.encode()
 	} else {
-		if f.After == nil && f.Since == nil && f.Until == nil && f.SenderJID == "" && f.MediaType == "" {
+		if f.After == nil && f.Since == nil && f.Until == nil && f.SenderJID == "" && f.MediaType == "" && f.FromMe == nil {
 			cp.Arrival = newest
 			page.Checkpoint = cp.encode()
 		}
@@ -168,6 +173,120 @@ func (s *Store) ListMessages(ctx context.Context, f MessageFilter) (MessagePage,
 			last := page.Messages[limit-1]
 			page.Next = &Cursor{Timestamp: last.Timestamp.Unix(), ChatJID: last.ChatJID, ID: last.ID}
 		}
+	}
+	return page, s.enrich(ctx, page.Messages, f.IncludeReactions)
+}
+
+func (s *Store) listMessagesAround(ctx context.Context, f MessageFilter) (MessagePage, error) {
+	if f.ChatJID == "" {
+		return MessagePage{}, fmt.Errorf("around_message_id requires chat_jid")
+	}
+	if f.Newer != "" || f.After != nil || f.Since != nil || f.Until != nil || f.SenderJID != "" || f.MediaType != "" || f.FromMe != nil {
+		return MessagePage{}, fmt.Errorf("around_message_id cannot be combined with cursor, after, since, until, sender_jid, media_type or from_me")
+	}
+	h, err := s.History(ctx, f.ChatJID)
+	if err != nil {
+		return MessagePage{}, err
+	}
+	page := MessagePage{History: h}
+	where, args := s.predicate(MessageFilter{ChatJID: f.ChatJID}, h)
+
+	qer := s.r
+	var tx *sql.Tx
+	if s.r == s.rdb {
+		tx, err = s.rdb.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return MessagePage{}, err
+		}
+		defer tx.Rollback()
+		qer = tx
+	}
+
+	if err := qer.QueryRowContext(ctx, "SELECT count(*) FROM messages m WHERE "+where, args...).Scan(&page.Total); err != nil {
+		return MessagePage{}, err
+	}
+	limit := clampLimit(f.Limit)
+	page.Pages = (page.Total + limit - 1) / limit
+
+	var joinArgs []any
+	joins := s.messageJoins(&joinArgs)
+	anchorQuery := "SELECT " + messageColumns + " FROM messages m" + joins + " WHERE " + where + " AND m.id = ? ORDER BY m.chat_jid = ? DESC LIMIT 1"
+	anchorArgs := append(append([]any{}, joinArgs...), args...)
+	anchorArgs = append(anchorArgs, f.AroundMessageID, f.ChatJID)
+	rows, err := qer.QueryContext(ctx, anchorQuery, anchorArgs...)
+	if err != nil {
+		return MessagePage{}, err
+	}
+	anchors, err := scanMessages(rows, false)
+	if err != nil {
+		return MessagePage{}, err
+	}
+	if len(anchors) == 0 {
+		return MessagePage{}, fmt.Errorf("message %s not found in chat %s", f.AroundMessageID, f.ChatJID)
+	}
+	anchor := anchors[0]
+	anchorTS := anchor.Timestamp.Unix()
+
+	var newer, older []Message
+	if limit > 1 {
+		newerQ := "SELECT " + messageColumns + " FROM messages m" + joins + " WHERE " + where +
+			" AND (m.timestamp,m.chat_jid,m.id) > (?,?,?) ORDER BY m.timestamp ASC,m.chat_jid ASC,m.id ASC LIMIT ?"
+		newerArgs := append(append([]any{}, joinArgs...), args...)
+		newerArgs = append(newerArgs, anchorTS, anchor.ChatJID, anchor.ID, limit-1)
+		nRows, err := qer.QueryContext(ctx, newerQ, newerArgs...)
+		if err != nil {
+			return MessagePage{}, err
+		}
+		newer, err = scanMessages(nRows, false)
+		if err != nil {
+			return MessagePage{}, err
+		}
+	}
+
+	olderQ := "SELECT " + messageColumns + " FROM messages m" + joins + " WHERE " + where +
+		" AND (m.timestamp,m.chat_jid,m.id) < (?,?,?) ORDER BY m.timestamp DESC,m.chat_jid DESC,m.id DESC LIMIT ?"
+	olderArgs := append(append([]any{}, joinArgs...), args...)
+	olderArgs = append(olderArgs, anchorTS, anchor.ChatJID, anchor.ID, limit)
+	oRows, err := qer.QueryContext(ctx, olderQ, olderArgs...)
+	if err != nil {
+		return MessagePage{}, err
+	}
+	older, err = scanMessages(oRows, false)
+	if err != nil {
+		return MessagePage{}, err
+	}
+
+	if tx != nil {
+		if err = tx.Commit(); err != nil {
+			return MessagePage{}, err
+		}
+	}
+
+	afterBudget := (limit - 1) / 2
+	beforeBudget := limit - 1 - afterBudget
+	takeNewer := min(len(newer), afterBudget)
+	takeOlder := min(len(older), beforeBudget)
+	if takeOlder < beforeBudget {
+		takeNewer = min(len(newer), takeNewer+(beforeBudget-takeOlder))
+	}
+	if takeNewer < afterBudget {
+		takeOlder = min(len(older), takeOlder+(afterBudget-takeNewer))
+	}
+
+	selectedNewer := newer[:takeNewer]
+	slices.Reverse(selectedNewer)
+	selectedOlder := older[:takeOlder]
+
+	msgs := make([]Message, 0, len(selectedNewer)+1+len(selectedOlder))
+	msgs = append(msgs, selectedNewer...)
+	msgs = append(msgs, anchor)
+	msgs = append(msgs, selectedOlder...)
+
+	page.Messages = msgs
+	page.HasMore = len(older) > takeOlder
+	if page.HasMore {
+		last := msgs[len(msgs)-1]
+		page.Next = &Cursor{Timestamp: last.Timestamp.Unix(), ChatJID: last.ChatJID, ID: last.ID}
 	}
 	return page, s.enrich(ctx, page.Messages, f.IncludeReactions)
 }
@@ -207,7 +326,7 @@ func (s *Store) SearchFiltered(ctx context.Context, query string, f MessageFilte
 		if f.Sort != "recent" {
 			order = "bm25(messages_fts)," + order
 		}
-	} else if f.Reaction != "" || f.SenderJID != "" || f.MediaType != "" {
+	} else if f.Reaction != "" || f.SenderJID != "" || f.MediaType != "" || f.FromMe != nil {
 		q += " FROM messages m"
 	} else {
 		return page, nil

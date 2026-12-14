@@ -63,6 +63,7 @@ func (s *Store) ApplyEdit(ctx context.Context, e Edit) error {
 		  AND (messages.sender_jid = ''
 		       OR messages.sender_jid = excluded.sender_jid
 		       OR messages.sender_jid = ?
+		       OR messages.sender_jid IN (SELECT peer FROM chat_peers WHERE jid = excluded.sender_jid)
 		       OR (messages.is_from_me = 1 AND excluded.is_from_me = 1))`,
 		e.ID, e.ChatJID, e.SenderJID, e.Content, e.At.Unix(), e.IsFromMe, e.MsgType, at,
 		strings.Join(e.Mentions, " "), e.AltSenderJID)
@@ -89,7 +90,7 @@ func (s *Store) MarkDeleted(ctx context.Context, chatJID, id string, at time.Tim
 		INSERT INTO messages (id, chat_jid, timestamp, deleted)
 		VALUES (?, ?, ?, 1)
 		ON CONFLICT(chat_jid, id) DO UPDATE SET
-			deleted = 1, pending_edit = 0, content = '', transcript = '', quoted_id = '', quoted_text = '', mentions = '', poll_options = '',
+			deleted = 1, pending_edit = 0, stt_pending = 0, content = '', transcript = '', quoted_id = '', quoted_text = '', mentions = '', poll_options = '',
 			media_type = '', filename = '', media_url = '', media_key = NULL,
 			file_sha256 = NULL, file_enc_sha256 = NULL, file_length = 0, media_path = ''`,
 		id, chatJID, at.Unix())

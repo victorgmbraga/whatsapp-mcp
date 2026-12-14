@@ -112,6 +112,12 @@ func (s *Store) attachMentions(ctx context.Context, msgs []Message) error {
 				jids = append(jids, j)
 			}
 		}
+		for _, j := range strings.Fields(m.quotedMentionJIDs) {
+			if !seen[j] {
+				seen[j] = true
+				jids = append(jids, j)
+			}
+		}
 	}
 	if len(jids) == 0 {
 		return nil
@@ -132,6 +138,18 @@ func (s *Store) attachMentions(ctx context.Context, msgs []Message) error {
 		}
 		msgs[i].Content = nameMentions(msgs[i].Content, byNumber)
 		msgs[i].Snippet = nameMentions(msgs[i].Snippet, byNumber)
+
+		if msgs[i].quotedMentionJIDs != "" && msgs[i].QuotedText != "" {
+			qByNumber := map[string]string{}
+			for _, j := range strings.Fields(msgs[i].quotedMentionJIDs) {
+				if name := names[j]; name != "" {
+					if user, _, ok := strings.Cut(j, "@"); ok && user != "" {
+						qByNumber[user] = name
+					}
+				}
+			}
+			msgs[i].QuotedText = nameMentions(msgs[i].QuotedText, qByNumber)
+		}
 	}
 	return nil
 }

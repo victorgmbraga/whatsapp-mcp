@@ -122,9 +122,10 @@ type Message struct {
 	Snippet string `json:"snippet,omitempty"`
 
 	// The stored forms of Mentions and Poll, read by decorate.
-	arrival     int64
-	mentionJIDs string
-	pollOptions string
+	arrival           int64
+	mentionJIDs       string
+	quotedMentionJIDs string
+	pollOptions       string
 }
 
 // Chat is a conversation, direct or group.
@@ -155,7 +156,7 @@ func Open(path string) (*Store, error) {
 		}
 	}
 
-	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)")
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)")
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
@@ -177,7 +178,7 @@ func Open(path string) (*Store, error) {
 	if isMem {
 		rdb = db
 	} else {
-		rdb, err = sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)")
+		rdb, err = sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)&_pragma=temp_store(MEMORY)")
 		if err != nil {
 			db.Close()
 			return nil, fmt.Errorf("open read database: %w", err)
@@ -226,6 +227,7 @@ func migrate(db *sql.DB) error {
 		{"view_once", "INTEGER NOT NULL DEFAULT 0"},
 		{"poll_options", "TEXT NOT NULL DEFAULT ''"},
 		{"quoted_text", "TEXT NOT NULL DEFAULT ''"},
+		{"stt_pending", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if have[col.name] {
 			continue
@@ -276,6 +278,7 @@ func (s *Store) Close() error {
 		err = s.rdb.Close()
 	}
 	if s.db != nil {
+		_, _ = s.db.Exec(`PRAGMA optimize`)
 		err = errors.Join(err, s.db.Close())
 	}
 	return err
@@ -439,7 +442,10 @@ func (s *Store) UpsertMessage(ctx context.Context, m StoredMessage) error {
 			transcript = CASE
 				WHEN excluded.view_once = 1 THEN ''
 				WHEN messages.deleted = 0 AND messages.view_once = 0 AND excluded.transcript <> '' THEN excluded.transcript
-				ELSE messages.transcript END`,
+				ELSE messages.transcript END,
+			stt_pending = CASE
+				WHEN excluded.view_once = 1 OR messages.deleted = 1 OR messages.view_once = 1 THEN 0
+				ELSE messages.stt_pending END`,
 		m.ID, m.ChatJID, m.SenderJID, m.Content, m.Timestamp.Unix(), m.IsFromMe,
 		m.MsgType, m.QuotedID, m.QuotedFallback, m.MediaType, m.Filename, m.MediaURL, m.MediaKey,
 		m.FileSHA256, m.FileEncSHA, m.FileLength, m.MediaPath, m.Transcript,
@@ -477,7 +483,12 @@ const messageColumns = `
 			ELSE COALESCE(NULLIF(qp.transcript, ''), qp.content) END
 		WHEN length(m.quoted_text) > 200 THEN substr(m.quoted_text, 1, 200) || '…'
 		ELSE m.quoted_text END,
-	m.view_once = 1, m.mentions, m.poll_options, m.rowid`
+	m.view_once = 1, m.mentions,
+	CASE
+		WHEN q.id IS NOT NULL THEN q.mentions
+		WHEN qp.id IS NOT NULL THEN qp.mentions
+		ELSE '' END,
+	m.poll_options, m.rowid`
 
 func (s *Store) messageJoins(args *[]any) string {
 	return `
@@ -510,7 +521,7 @@ func scanMessages(rows *sql.Rows, withSnippet bool) ([]Message, error) {
 		dest := []any{&m.ID, &m.ChatJID, &m.ChatName, &m.SenderJID,
 			&m.SenderName, &m.Content, &ts, &m.IsFromMe, &m.MsgType,
 			&m.MediaType, &m.Filename, &m.Transcript, &m.Edited, &m.QuotedID, &m.QuotedText,
-			&m.ViewOnce, &m.mentionJIDs, &m.pollOptions, &m.arrival}
+			&m.ViewOnce, &m.mentionJIDs, &m.quotedMentionJIDs, &m.pollOptions, &m.arrival}
 		if withSnippet {
 			dest = append(dest, &m.Snippet)
 		}
@@ -525,6 +536,12 @@ func scanMessages(rows *sql.Rows, withSnippet bool) ([]Message, error) {
 
 // SearchContacts looks in the contact table, merging verified PN/LID pairs.
 func (s *Store) SearchContacts(ctx context.Context, query string, limit int) ([]Contact, bool, error) {
+	return s.SearchContactsPage(ctx, query, limit, 0)
+}
+
+// SearchContactsPage looks in the contact table with offset paging, merging
+// verified PN/LID pairs.
+func (s *Store) SearchContactsPage(ctx context.Context, query string, limit, offset int) ([]Contact, bool, error) {
 	var args []any
 	allowedPN := s.scopeSQL("pn", &args)
 	allowedLID := s.scopeSQL("lid", &args)
@@ -547,8 +564,8 @@ func (s *Store) SearchContacts(ctx context.Context, query string, limit int) ([]
 	FROM merged
 	GROUP BY canonical, linked`
 	if query != "" {
-		like := likePattern(query)
-		q += ` HAVING max(fold(push_name) LIKE fold(?) ESCAPE '\' OR fold(business_name) LIKE fold(?) ESCAPE '\' OR fold(full_name) LIKE fold(?) ESCAPE '\' OR fold(canonical) LIKE fold(?) ESCAPE '\' OR fold(linked) LIKE fold(?) ESCAPE '\')`
+		like := likePattern(foldText(query))
+		q += ` HAVING max(fold(push_name) LIKE ? ESCAPE '\' OR fold(business_name) LIKE ? ESCAPE '\' OR fold(full_name) LIKE ? ESCAPE '\' OR fold(canonical) LIKE ? ESCAPE '\' OR fold(linked) LIKE ? ESCAPE '\')`
 		args = append(args, like, like, like, like, like)
 	}
 	limit = clampLimit(limit)
@@ -557,8 +574,8 @@ func (s *Store) SearchContacts(ctx context.Context, query string, limit int) ([]
 	                fold(coalesce(nullif(max(business_name), ''), '')),
 	                fold(coalesce(nullif(max(push_name), ''), '')),
 	                canonical
-	       LIMIT ?`
-	rows, err := s.r.QueryContext(ctx, q, append(args, limit+1)...)
+	       LIMIT ? OFFSET ?`
+	rows, err := s.r.QueryContext(ctx, q, append(args, limit+1, max(offset, 0))...)
 	if err != nil {
 		return nil, false, err
 	}
@@ -579,38 +596,83 @@ func (s *Store) SearchContacts(ctx context.Context, query string, limit int) ([]
 }
 
 // Counts reports how much history is stored, for the session health tool.
+// Verified PN/LID conversation pairs are counted once, matching ListChats.
 func (s *Store) Counts(ctx context.Context) (chats, messages int64, err error) {
 	var args []any
-	chatsAllowed := s.scopeSQL("jid", &args)
+	allowedPN := s.scopeSQL("pn", &args)
+	allowedLID := s.scopeSQL("lid", &args)
+	chatsAllowed := s.scopeSQL("c.jid", &args)
 	messagesAllowed := s.scopeSQL("m.chat_jid", &args)
-	err = s.r.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM chats WHERE `+chatsAllowed+`),
- (SELECT COUNT(*) FROM messages m WHERE `+visible+` AND `+messagesAllowed+`)`, args...).Scan(&chats, &messages)
+	err = s.r.QueryRowContext(ctx, `WITH pairs AS MATERIALIZED (
+		SELECT pn, lid FROM verified_links WHERE `+allowedPN+` AND `+allowedLID+`
+	)
+	SELECT (SELECT COUNT(DISTINCT coalesce(p.lid, l.lid, c.jid))
+	        FROM chats c
+	        LEFT JOIN pairs p ON c.jid = p.pn
+	        LEFT JOIN pairs l ON c.jid = l.lid
+	        WHERE `+chatsAllowed+`),
+	       (SELECT COUNT(*) FROM messages m WHERE `+visible+` AND `+messagesAllowed+`)`, args...).Scan(&chats, &messages)
 	return
 }
 
 // ftsQuery turns free text into a safe FTS5 MATCH expression.
 //
 // FTS5 treats characters like ", *, ^, (, ) and NEAR as syntax, so raw user
-// text is a syntax error waiting to happen. Every term is quoted, which makes
-// it a literal, and the terms are ANDed. A trailing * is kept outside the
-// quotes as an FTS5 prefix wildcard when the stem is non-empty.
+// text is a syntax error waiting to happen. Double-quoted spans become exact
+// FTS5 phrases; remaining words are quoted as literals, and all terms are
+// ANDed. A trailing * outside quotes is kept as an FTS5 prefix wildcard when
+// the stem is non-empty.
 func ftsQuery(raw string) string {
-	fields := strings.Fields(raw)
-	if len(fields) == 0 {
-		return ""
-	}
-	quoted := make([]string, 0, len(fields))
-	for _, f := range fields {
+	var terms []string
+	i := 0
+	for i < len(raw) {
+		for i < len(raw) && isASCIISpace(raw[i]) {
+			i++
+		}
+		if i >= len(raw) {
+			break
+		}
+		if raw[i] == '"' {
+			if end := strings.IndexByte(raw[i+1:], '"'); end >= 0 {
+				phrase := strings.TrimSpace(raw[i+1 : i+1+end])
+				i += end + 2
+				prefix := false
+				for i < len(raw) && raw[i] == '*' {
+					prefix = true
+					i++
+				}
+				if phrase != "" {
+					if prefix {
+						terms = append(terms, `"`+phrase+`"*`)
+					} else {
+						terms = append(terms, `"`+phrase+`"`)
+					}
+				}
+				continue
+			}
+		}
+		start := i
+		for i < len(raw) && !isASCIISpace(raw[i]) {
+			if raw[i] == '"' && i > start && strings.IndexByte(raw[i+1:], '"') >= 0 {
+				break
+			}
+			i++
+		}
+		f := raw[start:i]
 		stem := strings.TrimRight(f, "*")
 		if len(stem) < len(f) && stem != "" {
 			escaped := strings.ReplaceAll(stem, `"`, `""`)
-			quoted = append(quoted, `"`+escaped+`"*`)
+			terms = append(terms, `"`+escaped+`"*`)
 		} else {
 			escaped := strings.ReplaceAll(f, `"`, `""`)
-			quoted = append(quoted, `"`+escaped+`"`)
+			terms = append(terms, `"`+escaped+`"`)
 		}
 	}
-	return strings.Join(quoted, " AND ")
+	return strings.Join(terms, " AND ")
+}
+
+func isASCIISpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' || b == '\v'
 }
 
 func clampLimit(n int) int {
@@ -625,6 +687,7 @@ func clampLimit(n int) int {
 
 // Media is everything needed to fetch and decrypt one attachment.
 type Media struct {
+	ChatJID    string
 	MediaType  string
 	MediaURL   string
 	MediaKey   []byte
@@ -635,12 +698,28 @@ type Media struct {
 	MediaPath  string
 }
 
-// GetMedia returns the attachment metadata stored with a message.
+// GetMedia returns the attachment metadata stored with a message. For direct
+// chats with a verified PN/LID link (both within the allowlist), it falls back
+// to the linked address if the message was recorded there.
 func (s *Store) GetMedia(ctx context.Context, chatJID, messageID string) (Media, error) {
-	var m Media
 	if !s.Allows(chatJID) {
-		return m, ErrDenied
+		return Media{}, ErrDenied
 	}
+	m, err := s.getMediaExact(ctx, chatJID, messageID)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return m, err
+	}
+	if other, lerr := s.LinkedChat(ctx, chatJID); lerr == nil && other != "" {
+		m, err = s.getMediaExact(ctx, other, messageID)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return m, err
+		}
+	}
+	return Media{}, fmt.Errorf("no message %s in chat %s", messageID, chatJID)
+}
+
+func (s *Store) getMediaExact(ctx context.Context, chatJID, messageID string) (Media, error) {
+	var m Media
 	var viewOnce bool
 	err := s.r.QueryRowContext(ctx, `
 		SELECT media_type, media_url, media_key, file_sha256, file_enc_sha256,
@@ -648,22 +727,79 @@ func (s *Store) GetMedia(ctx context.Context, chatJID, messageID string) (Media,
 		FROM messages WHERE chat_jid = ? AND id = ? AND deleted = 0`, chatJID, messageID).
 		Scan(&m.MediaType, &m.MediaURL, &m.MediaKey, &m.FileSHA256, &m.FileEncSHA,
 			&m.FileLength, &m.Filename, &m.MediaPath, &viewOnce)
-	if err == sql.ErrNoRows {
-		return m, fmt.Errorf("no message %s in chat %s", messageID, chatJID)
+	if err != nil {
+		return Media{}, err
 	}
-	if err == nil && viewOnce {
+	if viewOnce {
 		return Media{}, fmt.Errorf("message %s was sent to be viewed once; its attachment is not kept", messageID)
 	}
-	return m, err
+	m.ChatJID = chatJID
+	return m, nil
 }
 
 // SetTranscript records a voice note's transcription on an existing non-deleted,
-// non-view-once message.
+// non-view-once message and clears any pending transcription flag.
 func (s *Store) SetTranscript(ctx context.Context, chatJID, messageID, text string) error {
 	_, err := s.w.ExecContext(ctx,
-		`UPDATE messages SET transcript=? WHERE chat_jid=? AND id=? AND deleted=0 AND view_once=0`,
+		`UPDATE messages SET transcript=?, stt_pending=0 WHERE chat_jid=? AND id=? AND deleted=0 AND view_once=0`,
 		text, chatJID, messageID)
 	return err
+}
+
+// MarkTranscriptionPending marks a stored voice note for background
+// transcription so restarts or queue saturation do not permanently drop it.
+func (s *Store) MarkTranscriptionPending(ctx context.Context, chatJID, messageID string) error {
+	_, err := s.w.ExecContext(ctx,
+		`UPDATE messages SET stt_pending=1
+		 WHERE chat_jid=? AND id=? AND deleted=0 AND view_once=0 AND transcript=''`,
+		chatJID, messageID)
+	return err
+}
+
+// ClearTranscriptionPending clears the pending transcription flag (e.g. after a
+// permanent failure or oversized audio).
+func (s *Store) ClearTranscriptionPending(ctx context.Context, chatJID, messageID string) error {
+	_, err := s.w.ExecContext(ctx,
+		`UPDATE messages SET stt_pending=0 WHERE chat_jid=? AND id=?`,
+		chatJID, messageID)
+	return err
+}
+
+// PendingAudio is a stored voice note waiting for background transcription.
+type PendingAudio struct {
+	ChatJID   string
+	MessageID string
+	Media
+}
+
+// PendingTranscriptions returns stored voice notes still marked stt_pending,
+// newest first.
+func (s *Store) PendingTranscriptions(ctx context.Context, limit int) ([]PendingAudio, error) {
+	if limit <= 0 {
+		limit = 64
+	}
+	rows, err := s.r.QueryContext(ctx, `
+		SELECT chat_jid, id, media_type, media_url, media_key, file_sha256, file_enc_sha256,
+		       file_length, filename, media_path
+		FROM messages
+		WHERE stt_pending = 1 AND deleted = 0 AND view_once = 0 AND transcript = ''
+		ORDER BY timestamp DESC
+		LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PendingAudio
+	for rows.Next() {
+		var p PendingAudio
+		if err := rows.Scan(&p.ChatJID, &p.MessageID, &p.MediaType, &p.MediaURL, &p.MediaKey,
+			&p.FileSHA256, &p.FileEncSHA, &p.FileLength, &p.Filename, &p.MediaPath); err != nil {
+			return nil, err
+		}
+		p.Media.ChatJID = p.ChatJID
+		out = append(out, p)
+	}
+	return out, rows.Err()
 }
 
 // ClearMediaPath clears cached media_path references to path.
