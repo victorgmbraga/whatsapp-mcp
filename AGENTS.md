@@ -71,11 +71,29 @@ Never tag by hand. Record what a change means for the user under
 release a major version: it would change the Go module path. Do not point any
 install path, script or doc at another repository's binaries or module path.
 
+## Dependencies
+
+Keep them few. Every module runs in the process that holds the session's
+credential. Before adding one, check whether a few dozen lines of our own would
+do: `internal/wa/qr.go` replaced a QR terminal library that way.
+
+whatsmeow has no tagged versions, and Dependabot is told to leave it alone.
+Update it by hand with `go get go.mau.fi/whatsmeow@main`, and read the diff
+between the old and the new commit before merging: it is the code that holds
+the session.
+
+GitHub Actions are pinned to a commit hash, with the version in a comment,
+because a tag can be moved to other code. Keep them that way. Dependabot
+updates both.
+
 ## Before claiming it works
 
 ```bash
 go build ./... && go test ./...
 ```
+
+CI also runs `govulncheck` at the version pinned in `.github/workflows/ci.yml`.
+Run it the same way after changing a dependency.
 
 A green suite is not a working server. Link a test device and run the real
 handshake before saying it works.
