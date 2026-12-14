@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -185,8 +186,28 @@ func TestRestrictedHTTPAndLargeAttachment(t *testing.T) {
 	if chats.Count != 1 || chats.Group == nil || !chats.Group.Members[0].Admin || chats.PictureFound == nil || !*chats.PictureFound {
 		t.Fatal(chats)
 	}
-	if _, ok := res.Content[0].(*mcp.ImageContent); !ok {
-		t.Fatal("no image")
+	var gotText *mcp.TextContent
+	var gotImage *mcp.ImageContent
+	for _, block := range res.Content {
+		switch v := block.(type) {
+		case *mcp.TextContent:
+			gotText = v
+		case *mcp.ImageContent:
+			gotImage = v
+		}
+	}
+	if gotText == nil {
+		t.Fatal("missing text content on list_chats with picture")
+	}
+	var textOut chatsOut
+	if err := json.Unmarshal([]byte(gotText.Text), &textOut); err != nil {
+		t.Fatalf("unmarshal text content: %v", err)
+	}
+	if textOut.Group == nil || textOut.PictureFound == nil || !*textOut.PictureFound || textOut.Note != untrustedNote {
+		t.Fatalf("unexpected text content payload: %+v", textOut)
+	}
+	if gotImage == nil || gotImage.MIMEType != "image/jpeg" || len(gotImage.Data) == 0 {
+		t.Fatalf("missing or invalid image content: %+v", gotImage)
 	}
 	out := decode[downloadMediaOut](t, call(t, cs, "download_media", map[string]any{"chat_jid": jid, "message_id": "BIG"}))
 	if !strings.HasPrefix(out.URL, ts.URL+"/media/") || strings.Contains(out.URL, token) || out.Bytes != len(data) || out.ExpiresAt == "" {

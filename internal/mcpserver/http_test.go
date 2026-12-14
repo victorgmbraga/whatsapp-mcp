@@ -211,3 +211,31 @@ func TestAgentReadsAnImageOverHTTP(t *testing.T) {
 		t.Fatalf("want the PNG bytes back intact over HTTP, got %d bytes", len(got))
 	}
 }
+
+func TestHTTPServerRejectsOversizedRequestBody(t *testing.T) {
+	const token = "wamcp_test_token_long_enough_to_pass_checks"
+	httpSrv, err := HTTPServer(New(Deps{}), "127.0.0.1:0", token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(httpSrv.Handler)
+	t.Cleanup(ts.Close)
+
+	oversized := bytes.NewReader(bytes.Repeat([]byte("a"), (4<<20)+1024))
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/", oversized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("want 413 Request Entity Too Large, got %d", resp.StatusCode)
+	}
+}

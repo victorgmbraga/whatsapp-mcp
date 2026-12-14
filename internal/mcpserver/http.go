@@ -53,7 +53,11 @@ func httpServer(srv *mcp.Server, addr, token string, links *mediaLinks) (*http.S
 
 	handler := mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return srv },
-		&mcp.StreamableHTTPOptions{MaxRequestBodyBytes: 4 << 20},
+		&mcp.StreamableHTTPOptions{
+			MaxRequestBodyBytes:          4 << 20,
+			SessionTimeout:               time.Hour,
+			PropagateRequestCancellation: true,
+		},
 	)
 
 	mux := http.NewServeMux()
