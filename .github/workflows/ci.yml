@@ -40,6 +40,8 @@ jobs:
         run: go mod tidy -diff
       - name: install script parses
         run: bash -n deploy/install.sh
+      - name: shellcheck
+        run: shellcheck deploy/install.sh
       # Fails only on vulnerabilities the code can reach. Pinned, and bumped
       # by hand, so a new govulncheck cannot change the verdict unannounced.
       - name: govulncheck

@@ -7,39 +7,20 @@
 #   own user      whatsappmcp, no login shell, no sudo
 #   own directory /var/lib/whatsapp-mcp, mode 700, owned by that user
 #   own port      8787 by default, bound to 127.0.0.1 only
+#   media cache   10GiB by default (--media-cache-max 0 disables eviction)
 #   token         /etc/whatsapp-mcp/token, readable by root and the agent's
 #                 user only, handed to the service with LoadCredential so it
 #                 never appears in ps or in the unit file
 #
 # Run it again to update: it downloads the release, verifies it, replaces the
-# binary and restarts the service, keeping the token and the data.
+# binary and restarts the service, keeping the token, config, and data.
 #
 # Usage:  sudo bash install.sh [--client-user hermes] [--port 8787]
 #                              [--transcribe off|local|groq] [--lang pt]
-#                              [--model NAME]
+#                              [--model NAME] [--media-cache-max 10GiB]
 #                              [--version latest|vX.Y.Z] [--binary PATH]
 
 set -euo pipefail
-
-PORT=8787
-CLIENT_USER=hermes
-TRANSCRIBE=off
-LANG_HINT=""
-MODEL=""
-VERSION=latest
-LOCAL_BINARY=""
-while [[ $# -gt 0 ]]; do
-  case $1 in
-    --port) PORT="$2"; shift 2 ;;
-    --client-user) CLIENT_USER="$2"; shift 2 ;;
-    --transcribe) TRANSCRIBE="$2"; shift 2 ;;
-    --lang) LANG_HINT="$2"; shift 2 ;;
-    --model) MODEL="$2"; shift 2 ;;
-    --version) VERSION="$2"; shift 2 ;;
-    --binary) LOCAL_BINARY="$2"; shift 2 ;;
-    *) echo "unknown argument: $1" >&2; exit 1 ;;
-  esac
-done
 
 REPO=victorgmbraga/whatsapp-mcp
 USER_NAME=whatsappmcp
@@ -47,18 +28,157 @@ DATA_DIR=/var/lib/whatsapp-mcp
 CONF_DIR=/etc/whatsapp-mcp
 TOKEN_FILE=${CONF_DIR}/token
 ENV_FILE=${CONF_DIR}/env
+INSTALL_CONF=${CONF_DIR}/install.conf
 BIN=/usr/local/bin/whatsapp-mcp
 UNIT=/etc/systemd/system/whatsapp-mcp.service
 
+PORT=8787
+CLIENT_USER=hermes
+TRANSCRIBE=off
+LANG_HINT=""
+MODEL=""
+MEDIA_CACHE_MAX=10GiB
+VERSION=latest
+LOCAL_BINARY=""
+
+TMP=""
+CONF_TMP=""
+cleanup() {
+  if [[ -n $TMP ]]; then
+    rm -rf "$TMP"
+  fi
+  if [[ -n $CONF_TMP ]]; then
+    rm -f "$CONF_TMP"
+  fi
+}
+trap cleanup EXIT
+
 fail() { echo "error: $*" >&2; exit 1; }
+
+# Safely load previously persisted options without evaluating arbitrary shell.
+load_install_conf() {
+  local conf_file=$1
+  local line key val
+  local dq_re='^"([^"]*)"$'
+  local sq_re="^'([^']*)'$"
+
+  [[ -f $conf_file ]] || return 0
+  if [[ ! -r $conf_file ]]; then
+    [[ $EUID -eq 0 ]] || fail "run with sudo"
+    fail "cannot read ${conf_file}"
+  fi
+
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%$'\r'}
+    [[ -z ${line//[[:space:]]/} ]] && continue
+    [[ $line =~ ^[[:space:]]*# ]] && continue
+    [[ $line == *=* ]] || continue
+
+    key=${line%%=*}
+    val=${line#*=}
+    key=${key#"${key%%[![:space:]]*}"}
+    key=${key%"${key##*[![:space:]]}"}
+    val=${val#"${val%%[![:space:]]*}"}
+    val=${val%"${val##*[![:space:]]}"}
+
+    if [[ $val =~ $dq_re || $val =~ $sq_re ]]; then
+      val=${BASH_REMATCH[1]}
+    fi
+
+    case $key in
+      PORT) PORT=$val ;;
+      CLIENT_USER) CLIENT_USER=$val ;;
+      TRANSCRIBE) TRANSCRIBE=$val ;;
+      LANG_HINT) LANG_HINT=$val ;;
+      MODEL) MODEL=$val ;;
+      MEDIA_CACHE_MAX) MEDIA_CACHE_MAX=$val ;;
+      *) ;;
+    esac
+  done < "$conf_file"
+}
+
+validate_options() {
+  local port_re='^[1-9][0-9]{0,4}$'
+  local user_re='^[a-zA-Z0-9._-]+$'
+  local lang_re='^[a-zA-Z]{2,3}(-[a-zA-Z0-9]+)?$'
+  local model_re='^[a-zA-Z0-9._:/-]+$'
+  local cache_re='^0$|^[1-9][0-9]*([KMGTkmgt][iI]?[bB]?)?$'
+  local version_re='^[a-zA-Z0-9._+-]+$'
+
+  if [[ ! $PORT =~ $port_re ]] || (( PORT < 1 || PORT > 65535 )); then
+    fail "--port must be an integer between 1 and 65535"
+  fi
+  if [[ -z $CLIENT_USER || ! $CLIENT_USER =~ $user_re ]]; then
+    fail "--client-user must be a valid username"
+  fi
+  case $TRANSCRIBE in
+    off|local|groq) ;;
+    *) fail "--transcribe must be off, local or groq" ;;
+  esac
+  if [[ -n $LANG_HINT && ! $LANG_HINT =~ $lang_re ]]; then
+    fail "--lang must be empty or match ${lang_re}"
+  fi
+  if [[ -n $MODEL && ! $MODEL =~ $model_re ]]; then
+    fail "--model must be empty or match ${model_re}"
+  fi
+  if [[ ! $MEDIA_CACHE_MAX =~ $cache_re ]]; then
+    fail "--media-cache-max must be 0 or a size like 10GiB"
+  fi
+  if [[ -z $LOCAL_BINARY && ! $VERSION =~ $version_re ]]; then
+    fail "--version must be 'latest' or a valid release tag"
+  fi
+}
+
+write_install_conf() {
+  CONF_TMP=$(mktemp "${CONF_DIR}/.install.conf.XXXXXX")
+  (
+    umask 077
+    cat > "$CONF_TMP" <<CONF
+# Saved by whatsapp-mcp install.sh; reused as defaults on update.
+PORT="${PORT}"
+CLIENT_USER="${CLIENT_USER}"
+TRANSCRIBE="${TRANSCRIBE}"
+LANG_HINT="${LANG_HINT}"
+MODEL="${MODEL}"
+MEDIA_CACHE_MAX="${MEDIA_CACHE_MAX}"
+CONF
+  ) || fail "failed to write ${INSTALL_CONF}"
+  chown root:root "$CONF_TMP"
+  chmod 0600 "$CONF_TMP"
+  mv -f "$CONF_TMP" "$INSTALL_CONF"
+  CONF_TMP=""
+}
+
+load_install_conf "$INSTALL_CONF"
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --port|--client-user|--transcribe|--lang|--model|--media-cache-max|--version|--binary)
+      [[ $# -ge 2 ]] || fail "missing argument for $1"
+      case $1 in
+        --port) PORT=$2 ;;
+        --client-user) CLIENT_USER=$2 ;;
+        --transcribe) TRANSCRIBE=$2 ;;
+        --lang) LANG_HINT=$2 ;;
+        --model) MODEL=$2 ;;
+        --media-cache-max) MEDIA_CACHE_MAX=$2 ;;
+        --version) VERSION=$2 ;;
+        --binary) LOCAL_BINARY=$2 ;;
+      esac
+      shift 2
+      ;;
+    *) fail "unknown argument: $1" ;;
+  esac
+done
+
+validate_options
 
 [[ $EUID -eq 0 ]] || fail "run with sudo"
 id -u "$CLIENT_USER" >/dev/null 2>&1 || fail "user ${CLIENT_USER} does not exist. Pass the agent's user with --client-user"
-case $TRANSCRIBE in off|local|groq) ;; *) fail "--transcribe must be off, local or groq" ;; esac
 
 # Refuse rather than fight for a port something else holds, unless it is this
 # service holding it, which is the update case.
-if ss -ltnp 2>/dev/null | grep ":${PORT} " | grep -vq whatsapp-mcp; then
+if ss -ltnp 2>/dev/null | grep -E "(:|])${PORT}[[:space:]]" | grep -vq whatsapp-mcp; then
   fail "port ${PORT} is already in use. Pick another with --port"
 fi
 
@@ -71,7 +191,6 @@ fi
 
 echo "==> installing the binary"
 TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT
 if [[ -n $LOCAL_BINARY ]]; then
   [[ -f $LOCAL_BINARY ]] || fail "no file at ${LOCAL_BINARY}"
   cp "$LOCAL_BINARY" "$TMP/whatsapp-mcp"
@@ -137,7 +256,7 @@ case $TRANSCRIBE in
     ;;
 esac
 if [[ -n $LANG_HINT ]]; then
-  EXTRA_ARGS="${EXTRA_ARGS} --transcribe-lang ${LANG_HINT}"
+  EXTRA_ARGS="${EXTRA_ARGS:+${EXTRA_ARGS} }--transcribe-lang ${LANG_HINT}"
 fi
 
 echo "==> systemd unit"
@@ -154,7 +273,7 @@ Group=${USER_NAME}
 EnvironmentFile=${ENV_FILE}
 ${EXTRA_ENV}
 LoadCredential=token:${TOKEN_FILE}
-ExecStart=${BIN} --http 127.0.0.1:${PORT} --token-file %d/token --data-dir ${DATA_DIR} ${EXTRA_ARGS}
+ExecStart=${BIN} --http 127.0.0.1:${PORT} --token-file %d/token --data-dir ${DATA_DIR} --media-cache-max "${MEDIA_CACHE_MAX}"${EXTRA_ARGS:+ ${EXTRA_ARGS}}
 Restart=always
 RestartSec=10
 
@@ -168,6 +287,7 @@ PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=true
 ProtectProc=invisible
+ProcSubset=pid
 ReadWritePaths=${DATA_DIR}
 ProtectKernelTunables=true
 ProtectKernelModules=true
@@ -181,10 +301,13 @@ LockPersonality=true
 SystemCallArchitectures=native
 RestrictAddressFamilies=AF_INET AF_INET6
 MemoryMax=${MEMORY_MAX}
+TimeoutStopSec=15
 
 [Install]
 WantedBy=multi-user.target
 UNIT
+
+write_install_conf
 
 systemctl daemon-reload
 systemctl enable whatsapp-mcp >/dev/null 2>&1 || true

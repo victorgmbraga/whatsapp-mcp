@@ -65,9 +65,27 @@ jobs:
         with:
           go-version: stable
 
-      # Nothing ships that the suite has not passed.
+      # Nothing ships that the suite and checks have not passed.
       - if: steps.plan.outputs.release == 'true'
         run: go vet ./... && go test -race ./...
+
+      - name: gofmt
+        if: steps.plan.outputs.release == 'true'
+        run: test -z "$(gofmt -l .)"
+
+      - name: go.mod is tidy
+        if: steps.plan.outputs.release == 'true'
+        run: go mod tidy -diff
+
+      - name: install script checks
+        if: steps.plan.outputs.release == 'true'
+        run: bash -n deploy/install.sh && shellcheck deploy/install.sh
+
+      # Fails only on vulnerabilities the code can reach. Pinned, and bumped
+      # by hand, so a new govulncheck cannot change the verdict unannounced.
+      - name: govulncheck
+        if: steps.plan.outputs.release == 'true'
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
       - name: Changelog and tag
         if: steps.plan.outputs.release == 'true'
