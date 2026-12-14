@@ -2,11 +2,17 @@
 
 | Component | Version | Last Updated |
 |-----------|---------|--------------|
-| whatsapp-mcp | 1.3.0 | 2026-12-14 |
+| whatsapp-mcp | 1.4.0 | 2026-12-14 |
 
 ---
 
 ## Unreleased
+
+---
+
+## 1.4.0
+
+Released 2026-12-14.
 
 - Updated dependencies: the MCP Go SDK to 1.9.1, the SQLite driver to
   1.64.0 and `golang.org/x/*`. This fixes GO-2026-7051 in `golang.org/x/net`,
