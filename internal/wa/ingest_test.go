@@ -275,7 +275,7 @@ func TestHistoryIsReadLikeLiveMessages(t *testing.T) {
 	if h2 := byID["H2"]; h2.SenderJID != "" {
 		t.Errorf("a group must never be named as the sender, got %q", h2.SenderJID)
 	}
-	if got, _ := c.st.SearchContacts(ctx, "46700000003", 10); len(got) != 0 {
+	if got, _, _ := c.st.SearchContacts(ctx, "46700000003", 10); len(got) != 0 {
 		t.Errorf("a number in the push name field was stored as a name: %+v", got)
 	}
 }

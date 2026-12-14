@@ -21,10 +21,12 @@ import (
 // Caps on what one message can add, so a malformed message cannot fill a
 // page on its own.
 const (
-	maxChoices     = 50
-	maxCards       = 10
-	maxButtonJSON  = 10_000
-	maxCardsNested = 2
+	maxChoices        = 50
+	maxCards          = 10
+	maxButtonJSON     = 10_000
+	maxCardsNested    = 2
+	maxContactDetails = 8
+	maxContactCards   = 20
 )
 
 // pollOf finds a poll's question and options in any of WhatsApp's versions of
@@ -314,7 +316,7 @@ func viewOnceText(msg *waE2E.Message) string {
 	case msg.GetVideoMessage() != nil:
 		kind, caption = "view-once video", msg.GetVideoMessage().GetCaption()
 	case msg.GetPtvMessage() != nil:
-		kind = "view-once video note"
+		kind, caption = "view-once video note", msg.GetPtvMessage().GetCaption()
 	case msg.GetAudioMessage().GetPTT():
 		kind = "view-once voice note"
 	case msg.GetAudioMessage() != nil:
@@ -340,4 +342,111 @@ func mentionsOf(ci *waE2E.ContextInfo) []string {
 		}
 	}
 	return out
+}
+
+func locationText(m *waE2E.LocationMessage) string {
+	if m == nil {
+		return ""
+	}
+	coords := ""
+	if lat, lon := m.GetDegreesLatitude(), m.GetDegreesLongitude(); lat != 0 || lon != 0 {
+		coords = fmt.Sprintf("Coordinates: %.6f, %.6f", lat, lon)
+	}
+	return lines("[location]", m.GetName(), m.GetAddress(), m.GetComment(), m.GetURL(), coords)
+}
+
+func liveLocationText(m *waE2E.LiveLocationMessage) string {
+	if m == nil {
+		return ""
+	}
+	coords := ""
+	if lat, lon := m.GetDegreesLatitude(), m.GetDegreesLongitude(); lat != 0 || lon != 0 {
+		coords = fmt.Sprintf("Coordinates: %.6f, %.6f", lat, lon)
+	}
+	return lines("[live location]", m.GetCaption(), coords)
+}
+
+func contactText(m *waE2E.ContactMessage) string {
+	if m == nil {
+		return ""
+	}
+	parts := []string{"[contact card]", m.GetDisplayName()}
+	parts = append(parts, vcardDetails(m.GetVcard())...)
+	return lines(parts...)
+}
+
+func vcardDetails(vcard string) []string {
+	if vcard == "" {
+		return nil
+	}
+	// Unfold RFC 2425/6350 folded lines before scanning properties.
+	unfolded := strings.NewReplacer("\r\n ", "", "\r\n\t", "", "\n ", "", "\n\t", "").Replace(vcard)
+	unfolded = strings.ReplaceAll(unfolded, "\r\n", "\n")
+
+	var out []string
+	seen := map[string]bool{}
+	unescape := strings.NewReplacer(`\,`, `,`, `\;`, `;`, `\n`, " ", `\N`, " ")
+	for _, line := range strings.Split(unfolded, "\n") {
+		prop, val, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		name, _, _ := strings.Cut(prop, ";")
+		if _, after, hasGroup := strings.Cut(name, "."); hasGroup {
+			name = after
+		}
+		name = strings.ToUpper(strings.TrimSpace(name))
+		switch name {
+		case "ORG":
+			var orgParts []string
+			for _, p := range strings.Split(val, ";") {
+				if p = strings.TrimSpace(unescape.Replace(p)); p != "" {
+					orgParts = append(orgParts, p)
+				}
+			}
+			val = strings.Join(orgParts, ", ")
+		case "TEL", "EMAIL":
+			val = strings.TrimSpace(unescape.Replace(val))
+		default:
+			continue
+		}
+		if val == "" {
+			continue
+		}
+		entry := name + ": " + val
+		if seen[entry] {
+			continue
+		}
+		seen[entry] = true
+		out = append(out, entry)
+		if len(out) >= maxContactDetails {
+			break
+		}
+	}
+	return out
+}
+
+func contactsArrayText(m *waE2E.ContactsArrayMessage) string {
+	if m == nil {
+		return ""
+	}
+	parts := []string{"[contact cards]", m.GetDisplayName()}
+	contacts := m.GetContacts()
+	for i, c := range contacts {
+		if i == maxContactCards {
+			parts = append(parts, fmt.Sprintf("... and %d more", len(contacts)-maxContactCards))
+			break
+		}
+		if card := contactText(c); card != "" {
+			parts = append(parts, card)
+		}
+	}
+	return lines(parts...)
+}
+
+func groupInviteText(m *waE2E.GroupInviteMessage) string {
+	if m == nil {
+		return ""
+	}
+	return lines("[group invite]", m.GetGroupName(), m.GetCaption())
 }

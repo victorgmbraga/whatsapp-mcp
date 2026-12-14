@@ -30,33 +30,67 @@ import (
 // How much backlog to ask WhatsApp for during pairing. The defaults deliver
 // about one message per chat, which builds a list but cannot be searched.
 const (
-	historySyncDays   = 1825 // five years
-	historySyncSizeMB = 4096
+	historySyncDays    = 1825 // five years
+	historySyncSizeMB  = 4096
+	maxTranscribeBytes = 25 << 20
+	sttQueueSize       = 64
 )
+
+var waVersionMu sync.Mutex
+
+type voiceJob struct {
+	info  types.MessageInfo
+	audio *waE2E.AudioMessage
+}
 
 // Client is a linked WhatsApp Web device backed by a message store.
 type Client struct {
-	wm *whatsmeow.Client
-	st *store.Store
+	wm        *whatsmeow.Client
+	container *sqlstore.Container
+	st        *store.Store
 
 	// out is where pairing instructions, the QR code and background errors
 	// go. Stderr by default, which systemd sends to the journal.
-	out io.Writer
+	out   io.Writer
+	outMu sync.Mutex
 
 	// stt is optional. When nil, voice notes are stored but not transcribed.
-	stt transcribe.Transcriber
+	stt          transcribe.Transcriber
+	sttQueue     chan voiceJob
+	sttRetryBase time.Duration
 
 	// dataDir is where downloaded attachments are written.
-	dataDir      string
-	publishMedia sync.Mutex
+	dataDir       string
+	mediaCacheMax int64
+	publishMedia  sync.Mutex
 
-	// decryptVote reads a poll vote. whatsmeow's, swapped in tests.
-	decryptVote func(context.Context, *events.Message) (*waE2E.PollVoteMessage, error)
+	runCtx    context.Context
+	runCancel context.CancelFunc
+	bgWG      sync.WaitGroup
+	syncWG    sync.WaitGroup
 
-	mu            sync.RWMutex
-	connected     bool
-	authenticated chan struct{}
-	syncing       bool
+	// Testable hooks wired to whatsmeow in New().
+	decryptVote     func(context.Context, *events.Message) (*waE2E.PollVoteMessage, error)
+	decryptReaction func(context.Context, *events.Message) (*waE2E.ReactionMessage, error)
+	downloadAudio   func(context.Context, *waE2E.AudioMessage) ([]byte, error)
+	downloadFile    func(context.Context, *mediaDownloadable, *os.File) error
+	fetchVersion    func(context.Context) (*waStore.WAVersionContainer, error)
+	getJoinedGroups func(context.Context) ([]*types.GroupInfo, error)
+
+	disconnectOnce sync.Once
+
+	mu               sync.RWMutex
+	initialized      bool
+	paired           bool
+	own              types.JID
+	pushName         string
+	connected        bool
+	authenticated    chan struct{}
+	closing          bool
+	syncInFlight     int
+	syncProgress     int
+	loggedOut        bool
+	disconnectReason string
 }
 
 // Options configures a client.
@@ -75,12 +109,61 @@ type Options struct {
 	// "WhatsApp MCP". WhatsApp shows "Other device" when a client sends
 	// nothing, which is what happens by default.
 	DeviceName string
+	// MediaCacheMaxBytes limits total cached media size on disk. Zero disables
+	// eviction; negative values are rejected by New.
+	MediaCacheMaxBytes int64
+}
+
+var logLevels = map[string]int{
+	"":      -1,
+	"DEBUG": 0,
+	"INFO":  1,
+	"WARN":  2,
+	"ERROR": 3,
+}
+
+type plainLogger struct {
+	out io.Writer
+	mu  *sync.Mutex
+	mod string
+	min int
+}
+
+func newPlainLogger(out io.Writer, mu *sync.Mutex, mod, minLevel string) *plainLogger {
+	if out == nil {
+		out = os.Stderr
+	}
+	if mu == nil {
+		mu = &sync.Mutex{}
+	}
+	return &plainLogger{out: out, mu: mu, mod: mod, min: logLevels[strings.ToUpper(minLevel)]}
+}
+
+func (l *plainLogger) outputf(level, msg string, args ...any) {
+	if l.out == nil || logLevels[level] < l.min {
+		return
+	}
+	line := fmt.Sprintf("%s [%s %s] %s\n", time.Now().Format("15:04:05.000"), l.mod, level, fmt.Sprintf(msg, args...))
+	l.mu.Lock()
+	_, _ = io.WriteString(l.out, line)
+	l.mu.Unlock()
+}
+
+func (l *plainLogger) Errorf(msg string, args ...any) { l.outputf("ERROR", msg, args...) }
+func (l *plainLogger) Warnf(msg string, args ...any)  { l.outputf("WARN", msg, args...) }
+func (l *plainLogger) Infof(msg string, args ...any)  { l.outputf("INFO", msg, args...) }
+func (l *plainLogger) Debugf(msg string, args ...any) { l.outputf("DEBUG", msg, args...) }
+func (l *plainLogger) Sub(mod string) waLog.Logger {
+	return &plainLogger{out: l.out, mu: l.mu, mod: l.mod + "/" + mod, min: l.min}
 }
 
 // New opens the session database and builds a client. It does not connect.
 func New(ctx context.Context, opts Options) (*Client, error) {
 	if opts.Store == nil {
 		return nil, fmt.Errorf("store is required")
+	}
+	if opts.MediaCacheMaxBytes < 0 {
+		return nil, fmt.Errorf("media cache max bytes must not be negative")
 	}
 	out := opts.Out
 	if out == nil {
@@ -89,6 +172,19 @@ func New(ctx context.Context, opts Options) (*Client, error) {
 
 	if err := os.MkdirAll(opts.DataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create data directory: %w", err)
+	}
+
+	c := &Client{
+		authenticated: make(chan struct{}, 1),
+		st:            opts.Store,
+		out:           out,
+		stt:           opts.Transcriber,
+		dataDir:       opts.DataDir,
+		mediaCacheMax: opts.MediaCacheMaxBytes,
+		initialized:   true,
+	}
+	if err := cleanOrphanDownloads(opts.DataDir); err != nil {
+		c.printf("clean orphan downloads: %v\n", err)
 	}
 
 	// Identify ourselves before the client is built. WhatsApp reads these
@@ -125,7 +221,7 @@ func New(ctx context.Context, opts Options) (*Client, error) {
 	if opts.Debug {
 		level = "DEBUG"
 	}
-	logger := waLog.Stdout("whatsapp", level, true)
+	logger := newPlainLogger(out, &c.outMu, "whatsapp", level)
 
 	// The session database holds the linked device's Signal keys. It is
 	// credentials, so it lives 0700 alongside the message store.
@@ -140,20 +236,129 @@ func New(ctx context.Context, opts Options) (*Client, error) {
 
 	device, err := container.GetFirstDevice(ctx)
 	if err != nil {
+		_ = container.Close()
 		return nil, fmt.Errorf("load device: %w", err)
 	}
 
-	c := &Client{
-		wm:            whatsmeow.NewClient(device, logger),
-		authenticated: make(chan struct{}, 1),
-		st:            opts.Store,
-		out:           out,
-		stt:           opts.Transcriber,
-		dataDir:       opts.DataDir,
+	c.container = container
+	c.wm = whatsmeow.NewClient(device, logger)
+	c.runCtx, c.runCancel = context.WithCancel(context.Background())
+	if device.ID != nil {
+		c.paired = true
+		c.own = *device.ID
+		c.pushName = device.PushName
 	}
 	c.decryptVote = c.wm.DecryptPollVote
+	c.decryptReaction = c.wm.DecryptReaction
+	c.downloadAudio = func(ctx context.Context, m *waE2E.AudioMessage) ([]byte, error) {
+		return c.wm.Download(ctx, m)
+	}
+	c.downloadFile = func(ctx context.Context, m *mediaDownloadable, f *os.File) error {
+		return c.wm.DownloadToFile(ctx, m, f)
+	}
+	c.fetchVersion = func(ctx context.Context) (*waStore.WAVersionContainer, error) {
+		return whatsmeow.GetLatestVersion(ctx, nil)
+	}
+	c.getJoinedGroups = c.wm.GetJoinedGroups
+	c.startTranscriptionWorkers()
 	c.wm.AddEventHandler(c.handleEvent)
 	return c, nil
+}
+
+func (c *Client) startTranscriptionWorkers() {
+	if c.stt == nil {
+		return
+	}
+	if c.runCtx == nil {
+		c.runCtx, c.runCancel = context.WithCancel(context.Background())
+	}
+	workers := 2
+	if strings.HasPrefix(c.stt.Name(), "local/") {
+		workers = 1
+	}
+	c.sttQueue = make(chan voiceJob, sttQueueSize)
+	for range workers {
+		c.bgWG.Add(1)
+		go c.sttWorker()
+	}
+}
+
+func (c *Client) sttWorker() {
+	defer c.bgWG.Done()
+	for {
+		select {
+		case <-c.runCtx.Done():
+			return
+		default:
+		}
+		select {
+		case <-c.runCtx.Done():
+			return
+		case job := <-c.sttQueue:
+			if c.runCtx.Err() != nil {
+				return
+			}
+			c.transcribeVoiceNote(c.runCtx, job.info, job.audio)
+		}
+	}
+}
+
+func (c *Client) printf(format string, args ...any) {
+	if c.out == nil {
+		return
+	}
+	c.outMu.Lock()
+	_, _ = fmt.Fprintf(c.out, format, args...)
+	c.outMu.Unlock()
+}
+
+func (c *Client) backgroundContext() context.Context {
+	if c.runCtx != nil {
+		return c.runCtx
+	}
+	return context.Background()
+}
+
+func (c *Client) tryBeginSync() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closing {
+		return false
+	}
+	c.syncWG.Add(1)
+	return true
+}
+
+func (c *Client) tryBeginBG() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closing {
+		return false
+	}
+	c.bgWG.Add(1)
+	return true
+}
+
+func (c *Client) refreshWAVersion(ctx context.Context) {
+	vctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	var (
+		latest *waStore.WAVersionContainer
+		err    error
+	)
+	if c.fetchVersion != nil {
+		latest, err = c.fetchVersion(vctx)
+	} else {
+		latest, err = whatsmeow.GetLatestVersion(vctx, nil)
+	}
+	if err != nil || latest == nil {
+		return
+	}
+	waVersionMu.Lock()
+	if waStore.GetWAVersion().LessThan(*latest) {
+		waStore.SetWAVersion(*latest)
+	}
+	waVersionMu.Unlock()
 }
 
 // Connect starts the connection and handles QR acceptance on first pairing.
@@ -162,12 +367,7 @@ func (c *Client) Connect(ctx context.Context) error {
 	// A stale Web revision can cause a 405 before WhatsApp issues a QR.
 	// Use the public revision when available, with a bounded fallback to
 	// the one bundled with whatsmeow. This process owns just one client.
-	versionCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	latest, err := whatsmeow.GetLatestVersion(versionCtx, nil)
-	cancel()
-	if err == nil && waStore.GetWAVersion().LessThan(*latest) {
-		waStore.SetWAVersion(*latest)
-	}
+	c.refreshWAVersion(ctx)
 
 	if c.wm.Store.ID != nil {
 		// Already paired. Reconnect using the stored session.
@@ -194,11 +394,14 @@ func (c *Client) waitForPairing(ctx context.Context, qrChan <-chan whatsmeow.QRC
 		case "code":
 			// The raw code is printed on its own line as well as drawn, so it
 			// can be pasted into any QR generator if the terminal mangles it.
-			fmt.Fprintln(c.out, "\nScan this with WhatsApp on your phone.")
-			fmt.Fprintln(c.out, "Settings, then Linked Devices, then Link a Device.")
-			fmt.Fprintf(c.out, "\nQR-CODE: %s\n\n", evt.Code)
-			if err := writeQR(c.out, evt.Code); err != nil {
-				fmt.Fprintf(c.out, "Could not draw the QR code (%v). Paste the QR-CODE line above into any QR generator.\n", err)
+			c.printf("\nScan this with WhatsApp on your phone.\n")
+			c.printf("Settings, then Linked Devices, then Link a Device.\n")
+			c.printf("\nQR-CODE: %s\n\n", evt.Code)
+			c.outMu.Lock()
+			err := writeQR(c.out, evt.Code)
+			c.outMu.Unlock()
+			if err != nil {
+				c.printf("Could not draw the QR code (%v). Paste the QR-CODE line above into any QR generator.\n", err)
 			}
 		case "success":
 			// Pairing is not finished when the code is accepted. WhatsApp
@@ -206,7 +409,7 @@ func (c *Client) waitForPairing(ctx context.Context, qrChan <-chan whatsmeow.QRC
 			// afterwards, and the session it wrote is only durable once that
 			// lands. Returning here killed the process mid-handshake, so the
 			// phone dropped the device and the local row went stale.
-			fmt.Fprintln(c.out, "\nCode accepted. Finishing the handshake, this takes a few seconds.")
+			c.printf("\nCode accepted. Finishing the handshake, this takes a few seconds.\n")
 			return nil
 		case "err-client-outdated", "err-unexpected-state":
 			return fmt.Errorf("pairing failed: %s", evt.Event)
@@ -244,16 +447,52 @@ func (c *Client) WaitForAuthentication(ctx context.Context) error {
 	}
 }
 
-// Disconnect closes the connection.
-func (c *Client) Disconnect() { c.wm.Disconnect() }
+// Disconnect closes the connection, waits for in-flight syncs and background
+// workers, and closes the session database.
+func (c *Client) Disconnect() {
+	if c == nil {
+		return
+	}
+	c.disconnectOnce.Do(func() {
+		if c.wm != nil {
+			c.wm.Disconnect()
+		}
+		c.mu.Lock()
+		c.closing = true
+		c.mu.Unlock()
+
+		syncDone := make(chan struct{})
+		go func() {
+			c.syncWG.Wait()
+			close(syncDone)
+		}()
+		timer := time.NewTimer(10 * time.Second)
+		select {
+		case <-syncDone:
+			timer.Stop()
+		case <-timer.C:
+		}
+
+		if c.runCancel != nil {
+			c.runCancel()
+		}
+		c.bgWG.Wait()
+		if c.container != nil {
+			_ = c.container.Close()
+		}
+	})
+}
 
 // Status reports connection health, for the session health tool.
 type Status struct {
-	Paired    bool   `json:"paired"`
-	Connected bool   `json:"connected"`
-	Syncing   bool   `json:"syncing"`
-	JID       string `json:"jid,omitempty"`
-	PushName  string `json:"push_name,omitempty"`
+	Paired           bool   `json:"paired"`
+	Connected        bool   `json:"connected"`
+	Syncing          bool   `json:"syncing"`
+	SyncProgress     int    `json:"sync_progress,omitempty"`
+	LoggedOut        bool   `json:"logged_out,omitempty"`
+	DisconnectReason string `json:"disconnect_reason,omitempty"`
+	JID              string `json:"jid,omitempty"`
+	PushName         string `json:"push_name,omitempty"`
 	// Transcription names the active provider, or is empty when off.
 	Transcription string `json:"transcription,omitempty"`
 }
@@ -263,13 +502,27 @@ func (c *Client) Status() Status {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	s := Status{Connected: c.connected, Syncing: c.syncing}
+	s := Status{
+		Connected:        c.connected,
+		Syncing:          c.syncInFlight > 0,
+		SyncProgress:     c.syncProgress,
+		LoggedOut:        c.loggedOut,
+		DisconnectReason: c.disconnectReason,
+	}
 	if c.stt != nil {
 		s.Transcription = c.stt.Name()
 	}
-	if id := c.wm.Store.ID; id != nil {
+	if c.initialized {
+		if c.paired && !c.own.IsEmpty() {
+			s.Paired = true
+			s.JID = c.own.String()
+			s.PushName = c.pushName
+		}
+		return s
+	}
+	if c.wm != nil && c.wm.Store != nil && c.wm.Store.ID != nil {
 		s.Paired = true
-		s.JID = id.String()
+		s.JID = c.wm.Store.ID.String()
 		s.PushName = c.wm.Store.PushName
 	}
 	return s
@@ -279,26 +532,51 @@ func (c *Client) Status() Status {
 func (c *Client) handleEvent(evt any) {
 	// Events arrive on whatsmeow's own goroutines with no context, so give
 	// each handler a bounded one rather than using context.Background.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(c.backgroundContext(), 30*time.Second)
 	defer cancel()
 
 	switch v := evt.(type) {
 	case *events.Connected:
 		c.setConnected(true)
-		// The address book is only readable once connected, and it is what
-		// gives one to one chats their names.
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			defer cancel()
-			if n, err := c.SyncContacts(ctx); err == nil && n > 0 {
-				fmt.Fprintf(c.out, "Synced %d contacts.\n", n)
-			}
-		}()
+		// The address book and group list are only readable once connected,
+		// and give chats their names.
+		if c.wm != nil && c.wm.Store != nil && c.wm.Store.Contacts != nil && c.tryBeginBG() {
+			bgCtx := c.backgroundContext()
+			go func() {
+				defer c.bgWG.Done()
+				sctx, scancel := context.WithTimeout(bgCtx, 2*time.Minute)
+				defer scancel()
+				if n, err := c.SyncContacts(sctx); err == nil && n > 0 {
+					c.printf("Synced %d contacts.\n", n)
+				}
+				if n, err := c.SyncGroups(sctx); err == nil && n > 0 {
+					c.printf("Synced %d groups.\n", n)
+				}
+			}()
+		}
 	case *events.Disconnected:
 		c.setConnected(false)
 	case *events.LoggedOut:
-		c.setConnected(false)
-		fmt.Fprintln(c.out, "Logged out of WhatsApp. Pair again to reconnect.")
+		reason := v.Reason.String()
+		c.setLoggedOut(reason)
+		c.printf("Logged out of WhatsApp (%s). Run whatsapp-mcp login to link again.\n", reason)
+	case *events.StreamReplaced:
+		c.setTerminalDisconnect("stream_replaced")
+		c.printf("WhatsApp connection replaced by another session with the same keys.\n")
+	case *events.TemporaryBan:
+		reason := fmt.Sprintf("temporary_ban (code %d, expire %s)", v.Code, v.Expire)
+		c.setTerminalDisconnect(reason)
+		c.printf("WhatsApp temporary ban: code %d (%s), expires in %s.\n", v.Code, v.Code.String(), v.Expire)
+	case *events.ClientOutdated:
+		c.setTerminalDisconnect("client_outdated")
+		c.printf("WhatsApp rejected connection: client outdated. Refreshing Web version.\n")
+		if c.tryBeginBG() {
+			bgCtx := c.backgroundContext()
+			go func() {
+				defer c.bgWG.Done()
+				c.refreshWAVersion(bgCtx)
+			}()
+		}
 	case *events.Message:
 		c.onMessage(ctx, v)
 	case *events.UndecryptableMessage:
@@ -311,15 +589,50 @@ func (c *Client) handleEvent(evt any) {
 		defer hcancel()
 		c.onHistorySync(hctx, v)
 	case *events.PushName:
-		_ = c.st.UpsertContact(ctx, store.Contact{
-			JID:      v.JID.ToNonAD().String(),
-			PushName: v.NewPushName,
-		})
+		if !v.JID.IsEmpty() && usableName(v.NewPushName) {
+			_ = c.st.UpsertContact(ctx, store.Contact{
+				JID:      v.JID.ToNonAD().String(),
+				PushName: v.NewPushName,
+			})
+		}
 	case *events.Contact:
-		_ = c.st.UpsertContact(ctx, store.Contact{
-			JID:      v.JID.ToNonAD().String(),
-			FullName: v.Action.GetFullName(),
-		})
+		if !v.JID.IsEmpty() {
+			_ = c.st.UpsertContact(ctx, store.Contact{
+				JID:      v.JID.ToNonAD().String(),
+				FullName: v.Action.GetFullName(),
+			})
+		}
+	case *events.GroupInfo:
+		if !v.JID.IsEmpty() && v.Name != nil && v.Name.Name != "" {
+			_ = c.st.UpsertChat(ctx, store.Chat{
+				JID:      v.JID.ToNonAD().String(),
+				Name:     v.Name.Name,
+				IsGroup:  true,
+				LastSeen: nonZeroUnixTime(v.Timestamp),
+			})
+		}
+		if v.Sender != nil && v.SenderPN != nil && !v.Sender.IsEmpty() && !v.SenderPN.IsEmpty() {
+			_ = c.st.ObserveLink(ctx, v.SenderPN.ToNonAD().String(), v.Sender.ToNonAD().String())
+		}
+	case *events.JoinedGroup:
+		if !v.JID.IsEmpty() {
+			_ = c.st.UpsertChat(ctx, store.Chat{
+				JID:      v.JID.ToNonAD().String(),
+				Name:     v.Name,
+				IsGroup:  true,
+				LastSeen: time.Unix(0, 0),
+			})
+		}
+		if v.Sender != nil && v.SenderPN != nil && !v.Sender.IsEmpty() && !v.SenderPN.IsEmpty() {
+			_ = c.st.ObserveLink(ctx, v.SenderPN.ToNonAD().String(), v.Sender.ToNonAD().String())
+		}
+	case *events.BusinessName:
+		if !v.JID.IsEmpty() && usableName(v.NewBusinessName) {
+			_ = c.st.UpsertContact(ctx, store.Contact{
+				JID:          v.JID.ToNonAD().String(),
+				BusinessName: v.NewBusinessName,
+			})
+		}
 	}
 }
 
@@ -327,6 +640,15 @@ func (c *Client) setConnected(v bool) {
 	c.mu.Lock()
 	c.connected = v
 	if v {
+		c.loggedOut = false
+		c.disconnectReason = ""
+		if c.wm != nil && c.wm.Store != nil {
+			if id := c.wm.Store.ID; id != nil {
+				c.paired = true
+				c.own = *id
+			}
+			c.pushName = c.wm.Store.PushName
+		}
 		select {
 		case c.authenticated <- struct{}{}:
 		default:
@@ -335,9 +657,37 @@ func (c *Client) setConnected(v bool) {
 	c.mu.Unlock()
 }
 
-func (c *Client) setSyncing(v bool) {
+func (c *Client) setLoggedOut(reason string) {
 	c.mu.Lock()
-	c.syncing = v
+	c.connected = false
+	c.paired = false
+	c.own = types.EmptyJID
+	c.pushName = ""
+	c.loggedOut = true
+	c.disconnectReason = reason
+	c.mu.Unlock()
+}
+
+func (c *Client) setTerminalDisconnect(reason string) {
+	c.mu.Lock()
+	c.connected = false
+	c.disconnectReason = reason
+	c.mu.Unlock()
+}
+
+func (c *Client) setSyncing(active bool, progress int) {
+	c.mu.Lock()
+	if active {
+		c.syncInFlight++
+		if progress > 0 {
+			c.syncProgress = progress
+		}
+	} else if c.syncInFlight > 0 {
+		c.syncInFlight--
+		if c.syncInFlight == 0 {
+			c.syncProgress = 0
+		}
+	}
 	c.mu.Unlock()
 }
 
@@ -359,6 +709,8 @@ func ExtractText(msg *waE2E.Message) string {
 		return msg.GetImageMessage().GetCaption()
 	case msg.GetVideoMessage().GetCaption() != "":
 		return msg.GetVideoMessage().GetCaption()
+	case msg.GetPtvMessage().GetCaption() != "":
+		return msg.GetPtvMessage().GetCaption()
 	case msg.GetDocumentMessage().GetCaption() != "":
 		return msg.GetDocumentMessage().GetCaption()
 	case msg.GetDocumentMessage().GetFileName() != "":
@@ -415,17 +767,17 @@ func ExtractText(msg *waE2E.Message) string {
 	case msg.GetDocumentMessage() != nil:
 		return "[document]"
 	case msg.GetLocationMessage() != nil:
-		return "[location]"
+		return locationText(msg.GetLocationMessage())
 	case msg.GetLiveLocationMessage() != nil:
-		return "[live location]"
+		return liveLocationText(msg.GetLiveLocationMessage())
 	case msg.GetContactMessage() != nil:
-		return "[contact card]"
+		return contactText(msg.GetContactMessage())
 	case msg.GetContactsArrayMessage() != nil:
-		return "[contact cards]"
+		return contactsArrayText(msg.GetContactsArrayMessage())
 	case msg.GetPollUpdateMessage() != nil:
 		return "[poll vote]"
 	case msg.GetGroupInviteMessage() != nil:
-		return "[group invite]"
+		return groupInviteText(msg.GetGroupInviteMessage())
 	case msg.GetProductMessage() != nil:
 		return "[product]"
 	case msg.GetOrderMessage() != nil:
@@ -469,7 +821,7 @@ func messageType(msg *waE2E.Message) string {
 	switch {
 	case msg.GetImageMessage() != nil:
 		return "image"
-	case msg.GetVideoMessage() != nil:
+	case msg.GetVideoMessage() != nil, msg.GetPtvMessage() != nil:
 		return "video"
 	case msg.GetAudioMessage() != nil:
 		return "audio"
@@ -477,9 +829,9 @@ func messageType(msg *waE2E.Message) string {
 		return "document"
 	case msg.GetStickerMessage() != nil:
 		return "sticker"
-	case msg.GetLocationMessage() != nil:
+	case msg.GetLocationMessage() != nil, msg.GetLiveLocationMessage() != nil:
 		return "location"
-	case msg.GetContactMessage() != nil:
+	case msg.GetContactMessage() != nil, msg.GetContactsArrayMessage() != nil:
 		return "contact"
 	case pollOf(msg) != nil:
 		return "poll"
@@ -491,6 +843,24 @@ func messageType(msg *waE2E.Message) string {
 	return "text"
 }
 
+type mediaFields interface {
+	GetDirectPath() string
+	GetURL() string
+	GetMediaKey() []byte
+	GetFileSHA256() []byte
+	GetFileEncSHA256() []byte
+	GetFileLength() uint64
+}
+
+func setMedia(sm *store.StoredMessage, kind string, m mediaFields) {
+	sm.MediaType = kind
+	sm.MediaURL = firstNonEmpty(m.GetDirectPath(), m.GetURL())
+	sm.MediaKey = m.GetMediaKey()
+	sm.FileSHA256 = m.GetFileSHA256()
+	sm.FileEncSHA = m.GetFileEncSHA256()
+	sm.FileLength = m.GetFileLength()
+}
+
 // fillMedia records what is needed to fetch an attachment later, without
 // downloading it now.
 //
@@ -499,65 +869,115 @@ func messageType(msg *waE2E.Message) string {
 func fillMedia(sm *store.StoredMessage, msg *waE2E.Message) {
 	switch {
 	case msg.GetImageMessage() != nil:
-		m := msg.GetImageMessage()
-		sm.MediaType, sm.MediaURL, sm.MediaKey = "image", firstNonEmpty(m.GetDirectPath(), m.GetURL()), m.GetMediaKey()
-		sm.FileSHA256, sm.FileEncSHA, sm.FileLength = m.GetFileSHA256(), m.GetFileEncSHA256(), m.GetFileLength()
+		setMedia(sm, "image", msg.GetImageMessage())
 	case msg.GetVideoMessage() != nil:
-		m := msg.GetVideoMessage()
-		sm.MediaType, sm.MediaURL, sm.MediaKey = "video", firstNonEmpty(m.GetDirectPath(), m.GetURL()), m.GetMediaKey()
-		sm.FileSHA256, sm.FileEncSHA, sm.FileLength = m.GetFileSHA256(), m.GetFileEncSHA256(), m.GetFileLength()
+		setMedia(sm, "video", msg.GetVideoMessage())
+	case msg.GetPtvMessage() != nil:
+		setMedia(sm, "video", msg.GetPtvMessage())
 	case msg.GetAudioMessage() != nil:
-		m := msg.GetAudioMessage()
-		sm.MediaType, sm.MediaURL, sm.MediaKey = "audio", firstNonEmpty(m.GetDirectPath(), m.GetURL()), m.GetMediaKey()
-		sm.FileSHA256, sm.FileEncSHA, sm.FileLength = m.GetFileSHA256(), m.GetFileEncSHA256(), m.GetFileLength()
+		setMedia(sm, "audio", msg.GetAudioMessage())
 	case msg.GetDocumentMessage() != nil:
 		m := msg.GetDocumentMessage()
-		sm.MediaType, sm.MediaURL, sm.MediaKey = "document", firstNonEmpty(m.GetDirectPath(), m.GetURL()), m.GetMediaKey()
-		sm.FileSHA256, sm.FileEncSHA, sm.FileLength = m.GetFileSHA256(), m.GetFileEncSHA256(), m.GetFileLength()
+		setMedia(sm, "document", m)
 		sm.Filename = m.GetFileName()
 	}
 }
 
+func (c *Client) enqueueVoiceNote(info types.MessageInfo, audio *waE2E.AudioMessage) {
+	if c.sttQueue == nil || audio == nil {
+		return
+	}
+	if c.runCtx != nil && c.runCtx.Err() != nil {
+		return
+	}
+	select {
+	case c.sttQueue <- voiceJob{info: info, audio: audio}:
+	default:
+		c.printf("transcription: queue full, skipping voice note %s\n", info.ID)
+	}
+}
+
+func (c *Client) downloadVoiceBytes(ctx context.Context, audio *waE2E.AudioMessage) ([]byte, error) {
+	if c.downloadAudio != nil {
+		return c.downloadAudio(ctx, audio)
+	}
+	if c.wm == nil {
+		return nil, fmt.Errorf("whatsmeow client unavailable")
+	}
+	return c.wm.Download(ctx, audio)
+}
+
 // transcribeVoiceNote downloads a voice note, decrypts it and stores the text.
 //
-// This runs on its own goroutine because transcription of a long note takes
-// far longer than an event handler should block for, and a slow provider must
-// never stall the WhatsApp connection.
+// This runs on background worker goroutines because transcription takes far
+// longer than an event handler should block for, and a slow provider must never
+// stall the WhatsApp connection.
 //
 // Failure is deliberately quiet. A voice note that cannot be transcribed is
 // still stored and still readable; only the search text is missing, and an
 // error here must not lose the message.
-func (c *Client) transcribeVoiceNote(info types.MessageInfo, audio *waE2E.AudioMessage) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+func (c *Client) transcribeVoiceNote(ctx context.Context, info types.MessageInfo, audio *waE2E.AudioMessage) {
+	if c.stt == nil || audio == nil {
+		return
+	}
+	tctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 
-	data, err := c.wm.Download(ctx, audio)
+	data, err := c.downloadVoiceBytes(tctx, audio)
 	if err != nil {
-		fmt.Fprintf(c.out, "transcription: could not fetch voice note %s: %v\n", info.ID, err)
+		c.printf("transcription: could not fetch voice note %s: %v\n", info.ID, err)
+		return
+	}
+	if len(data) == 0 {
+		return
+	}
+	if len(data) > maxTranscribeBytes {
+		c.printf("transcription: voice note %s exceeds %d bytes, skipping\n", info.ID, maxTranscribeBytes)
 		return
 	}
 
-	// WhatsApp voice notes are Ogg Opus. Groq takes that as is, and local
-	// whisper decodes it with ffmpeg.
-	text, err := c.stt.Transcribe(ctx, data, "voice-note.ogg")
-	if err != nil {
-		fmt.Fprintf(c.out, "transcription failed for %s: %v\n", info.ID, err)
-		return
+	retryBase := c.sttRetryBase
+	if retryBase <= 0 {
+		retryBase = 2 * time.Second
 	}
-	if strings.TrimSpace(text) == "" {
+
+	var text string
+	for attempt := range 3 {
+		// WhatsApp voice notes are Ogg Opus. Groq takes that as is, and local
+		// whisper decodes it with ffmpeg.
+		text, err = c.stt.Transcribe(tctx, data, "voice-note.ogg")
+		if err == nil {
+			break
+		}
+		delay, retryable := transcribe.IsRetryable(err)
+		if !retryable || attempt == 2 {
+			c.printf("transcription failed for %s: %v\n", info.ID, err)
+			return
+		}
+		wait := retryBase << attempt
+		if delay > wait {
+			wait = delay
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-tctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+
+	text = strings.TrimSpace(text)
+	if text == "" {
 		return
 	}
 
 	// Writing the transcript fires the FTS trigger, so it becomes searchable
-	// with no further work.
-	_ = c.st.UpsertMessage(ctx, store.StoredMessage{
-		Message: store.Message{
-			ID:        info.ID,
-			ChatJID:   info.Chat.ToNonAD().String(),
-			Timestamp: info.Timestamp,
-		},
-		Transcript: text,
-	})
+	// with no further work. Use WithoutCancel so an already-completed
+	// transcription still persists while Disconnect waits for workers to drain.
+	sctx, scancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer scancel()
+	_ = c.st.SetTranscript(sctx, info.Chat.ToNonAD().String(), info.ID, text)
 }
 
 // SyncContacts copies WhatsApp's own contact list into the store.
@@ -570,6 +990,9 @@ func (c *Client) transcribeVoiceNote(info types.MessageInfo, audio *waE2E.AudioM
 // Without this, a freshly paired account shows hundreds of unnamed chats even
 // though the names were sitting on disk the whole time.
 func (c *Client) SyncContacts(ctx context.Context) (int, error) {
+	if c.wm == nil || c.wm.Store == nil || c.wm.Store.Contacts == nil {
+		return 0, nil
+	}
 	all, err := c.wm.Store.Contacts.GetAllContacts(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("read contact store: %w", err)
@@ -602,6 +1025,45 @@ func (c *Client) SyncContacts(ctx context.Context) (int, error) {
 		//
 		// LID chats get their name from history sync, which carries the
 		// correct one, and from push names captured on arrival.
+	}
+	return n, nil
+}
+
+// SyncGroups copies WhatsApp's joined group names into the store.
+func (c *Client) SyncGroups(ctx context.Context) (int, error) {
+	var (
+		groups []*types.GroupInfo
+		err    error
+	)
+	switch {
+	case c.getJoinedGroups != nil:
+		groups, err = c.getJoinedGroups(ctx)
+	case c.wm != nil:
+		groups, err = c.wm.GetJoinedGroups(ctx)
+	default:
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read joined groups: %w", err)
+	}
+	n := 0
+	for _, g := range groups {
+		if g == nil || g.JID.IsEmpty() {
+			continue
+		}
+		jid := g.JID.ToNonAD().String()
+		if isNotAConversation(jid) {
+			continue
+		}
+		if err := c.st.UpsertChat(ctx, store.Chat{
+			JID:      jid,
+			Name:     g.Name,
+			IsGroup:  true,
+			LastSeen: time.Unix(0, 0),
+		}); err != nil {
+			continue
+		}
+		n++
 	}
 	return n, nil
 }

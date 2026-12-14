@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waWeb"
@@ -51,6 +52,8 @@ func (c *Client) onMessage(ctx context.Context, evt *events.Message) {
 		if !alt.IsEmpty() {
 			_ = c.st.ObserveLink(ctx, evt.Info.Chat.ToNonAD().String(), alt.ToNonAD().String())
 		}
+	} else if !evt.Info.Sender.IsEmpty() && !evt.Info.SenderAlt.IsEmpty() {
+		_ = c.st.ObserveLink(ctx, evt.Info.Sender.ToNonAD().String(), evt.Info.SenderAlt.ToNonAD().String())
 	}
 	// whatsmeow has already taken the view-once envelope off and says so.
 	msg, once := peel(evt.Message)
@@ -66,14 +69,19 @@ func (c *Client) onMessage(ctx context.Context, evt *events.Message) {
 	c.noteChat(ctx, evt.Info)
 
 	if c.transcribes(msg, once) {
-		go c.transcribeVoiceNote(evt.Info, msg.GetAudioMessage())
+		c.enqueueVoiceNote(evt.Info, msg.GetAudioMessage())
 	}
 }
 
-// transcribes says whether a message gets a transcript. A view-once voice
-// note is meant to be heard once, and a transcript would keep it for good.
+// transcribes says whether a message gets a transcript. Only voice notes
+// (PTT) below the provider limit are queued, and a view-once voice note is
+// meant to be heard once, so a transcript would keep it for good.
 func (c *Client) transcribes(msg *waE2E.Message, once bool) bool {
-	return c.stt != nil && msg.GetAudioMessage() != nil && !viewOnceMedia(msg, once)
+	audio := msg.GetAudioMessage()
+	if c.stt == nil || audio == nil || !audio.GetPTT() || viewOnceMedia(msg, once) {
+		return false
+	}
+	return audio.GetFileLength() == 0 || audio.GetFileLength() <= maxTranscribeBytes
 }
 
 // onUnavailable records a view-once message sent to this account.
@@ -115,6 +123,10 @@ func (c *Client) onUnavailable(ctx context.Context, evt *events.UndecryptableMes
 
 // noteChat records the chat a new message arrived in.
 func (c *Client) noteChat(ctx context.Context, info types.MessageInfo) {
+	c.noteChatWith(ctx, c.st, info)
+}
+
+func (c *Client) noteChatWith(ctx context.Context, st *store.Store, info types.MessageInfo) {
 	// Only an INBOUND message may name a chat.
 	//
 	// evt.Info.PushName is the sender's name, which on a message you sent is
@@ -130,7 +142,7 @@ func (c *Client) noteChat(ctx context.Context, info types.MessageInfo) {
 	if !info.IsFromMe && !info.IsGroup {
 		name = info.PushName
 	}
-	_ = c.st.UpsertChat(ctx, store.Chat{
+	_ = st.UpsertChat(ctx, store.Chat{
 		JID:      info.Chat.ToNonAD().String(),
 		Name:     name,
 		IsGroup:  info.IsGroup,
@@ -138,79 +150,145 @@ func (c *Client) noteChat(ctx context.Context, info types.MessageInfo) {
 	})
 }
 
+const historyBatchSize = 500
+
 // onHistorySync persists a batch of backfilled conversations.
 //
 // The store deliberately does not enforce the chat reference, so a message
 // that arrives before its chat is kept rather than dropped.
 func (c *Client) onHistorySync(ctx context.Context, evt *events.HistorySync) {
-	c.setSyncing(true)
-	defer c.setSyncing(false)
-
-	for _, pair := range evt.Data.GetPhoneNumberToLidMappings() {
-		_ = c.st.ObserveLink(ctx, pair.GetPnJID(), pair.GetLidJID())
+	if evt == nil || evt.Data == nil {
+		return
 	}
+	if !c.tryBeginSync() {
+		return
+	}
+	defer c.syncWG.Done()
+
+	c.setSyncing(true, int(evt.Data.GetProgress()))
+	defer c.setSyncing(false, 0)
+
+	mappings := evt.Data.GetPhoneNumberToLidMappings()
+	pushnames := evt.Data.GetPushnames()
+	inlineContacts := evt.Data.GetInlineContacts()
+	if len(mappings) > 0 || len(pushnames) > 0 || len(inlineContacts) > 0 {
+		_ = c.st.Batch(ctx, func(st *store.Store) error {
+			for _, pair := range mappings {
+				_ = st.ObserveLink(ctx, pair.GetPnJID(), pair.GetLidJID())
+			}
+			for _, p := range pushnames {
+				jid := normalizeJID(p.GetID())
+				if jid.IsEmpty() || jid.Server == types.GroupServer || isNotAConversation(jid.String()) || !usableName(p.GetPushname()) {
+					continue
+				}
+				_ = st.UpsertContact(ctx, store.Contact{
+					JID:      jid.String(),
+					PushName: p.GetPushname(),
+				})
+			}
+			for _, ic := range inlineContacts {
+				pn := jidString(normalizeJID(ic.GetPnJID()))
+				lid := jidString(normalizeJID(ic.GetLidJID()))
+				if pn != "" && lid != "" {
+					_ = st.ObserveLink(ctx, pn, lid)
+				}
+				target := firstNonEmpty(pn, lid)
+				name := firstNonEmpty(ic.GetFullName(), ic.GetFirstName())
+				if target != "" && !isNotAConversation(target) && name != "" {
+					_ = st.UpsertContact(ctx, store.Contact{
+						JID:      target,
+						FullName: name,
+					})
+				}
+			}
+			return nil
+		})
+	}
+
 	own := c.ownJID()
 	for _, conv := range evt.Data.GetConversations() {
-		chatJID, err := types.ParseJID(conv.GetID())
-		if err != nil {
-			continue
-		}
-		chatJID = chatJID.ToNonAD()
-		if chatJID.Server == types.LegacyUserServer {
-			chatJID.Server = types.DefaultUserServer
-		}
-		if isNotAConversation(chatJID.String()) {
+		chatJID := normalizeJID(conv.GetID())
+		if chatJID.IsEmpty() || isNotAConversation(chatJID.String()) {
 			continue
 		}
 
 		jid := chatJID.String()
-		if conv.GetPnJID() != "" {
-			_ = c.st.ObserveLink(ctx, jid, conv.GetPnJID())
-		}
-		if conv.GetLidJID() != "" {
-			_ = c.st.ObserveLink(ctx, jid, conv.GetLidJID())
-		}
-		if conv.EndOfHistoryTransferType != nil {
-			_ = c.st.RecordBoundary(ctx, jid, conv.GetEndOfHistoryTransferType() != waHistorySync.Conversation_COMPLETE_AND_NO_MORE_MESSAGE_REMAIN_ON_PRIMARY)
-		}
+		msgs := conv.GetMessages()
 		var newest time.Time
-		for _, hm := range conv.GetMessages() {
-			wm := hm.GetMessage()
-			if wm.GetKey() == nil {
-				continue
+
+		recordConvMeta := func(st *store.Store) {
+			if conv.GetPnJID() != "" {
+				_ = st.ObserveLink(ctx, jid, conv.GetPnJID())
 			}
-			info := historyInfo(chatJID, wm, own)
-			msg, once := peel(wm.GetMessage())
-			result := c.record(ctx, info, msg, once)
-			if result != ignored {
-				c.notePushName(ctx, info)
+			if conv.GetLidJID() != "" {
+				_ = st.ObserveLink(ctx, jid, conv.GetLidJID())
 			}
-			c.recordHistoryVotes(ctx, chatJID, wm, own)
-			for _, r := range wm.GetReactions() {
-				k := r.GetKey()
-				if k == nil || info.ID == "" {
-					continue
-				}
-				sender := keySender(chatJID, k.GetFromMe(), k.GetParticipant(), own)
-				if sender == "" {
-					continue
-				}
-				_ = c.st.SetReaction(ctx, store.StoredReaction{
-					Reaction: store.Reaction{Emoji: r.GetText(), SenderJID: sender, IsFromMe: k.GetFromMe()},
-					ChatJID:  jid, TargetID: info.ID, At: whenMS(r.GetSenderTimestampMS(), info.Timestamp),
-				})
+			if conv.EndOfHistoryTransferType != nil {
+				_ = st.RecordBoundary(ctx, jid, conv.GetEndOfHistoryTransferType() != waHistorySync.Conversation_COMPLETE_AND_NO_MORE_MESSAGE_REMAIN_ON_PRIMARY)
 			}
-			if result == stored && info.Timestamp.After(newest) {
-				newest = info.Timestamp
-			}
+		}
+		upsertConvChat := func(st *store.Store) {
+			_ = st.UpsertChat(ctx, store.Chat{
+				JID:      jid,
+				Name:     conv.GetName(),
+				IsGroup:  chatJID.Server == types.GroupServer,
+				LastSeen: nonZeroUnixTime(newest),
+			})
 		}
 
-		_ = c.st.UpsertChat(ctx, store.Chat{
-			JID:      chatJID.String(),
-			Name:     conv.GetName(),
-			IsGroup:  chatJID.Server == types.GroupServer,
-			LastSeen: newest,
-		})
+		if len(msgs) == 0 {
+			_ = c.st.Batch(ctx, func(st *store.Store) error {
+				recordConvMeta(st)
+				upsertConvChat(st)
+				return nil
+			})
+			continue
+		}
+
+		for start := 0; start < len(msgs); start += historyBatchSize {
+			end := min(start+historyBatchSize, len(msgs))
+			isFirst := start == 0
+			isLast := end == len(msgs)
+			_ = c.st.Batch(ctx, func(st *store.Store) error {
+				if isFirst {
+					recordConvMeta(st)
+				}
+				for _, hm := range msgs[start:end] {
+					wm := hm.GetMessage()
+					if wm.GetKey() == nil {
+						continue
+					}
+					info := historyInfo(chatJID, wm, own)
+					msg, once := peel(wm.GetMessage())
+					result := c.recordWith(ctx, st, info, msg, once)
+					if result != ignored {
+						c.notePushNameWith(ctx, st, info)
+					}
+					c.recordHistoryVotesWith(ctx, st, chatJID, wm, own)
+					for _, r := range wm.GetReactions() {
+						k := r.GetKey()
+						if k == nil || info.ID == "" {
+							continue
+						}
+						sender := keySender(chatJID, k.GetFromMe(), k.GetParticipant(), own)
+						if sender == "" {
+							continue
+						}
+						_ = st.SetReaction(ctx, store.StoredReaction{
+							Reaction: store.Reaction{Emoji: r.GetText(), SenderJID: sender, IsFromMe: k.GetFromMe()},
+							ChatJID:  jid, TargetID: info.ID, At: whenMS(r.GetSenderTimestampMS(), info.Timestamp),
+						})
+					}
+					if result == stored && info.Timestamp.After(newest) {
+						newest = info.Timestamp
+					}
+				}
+				if isLast {
+					upsertConvChat(st)
+				}
+				return nil
+			})
+		}
 	}
 }
 
@@ -264,11 +342,15 @@ func historyInfo(chat types.JID, wm *waWeb.WebMessageInfo, own types.JID) types.
 //
 // once says the message came inside a view-once envelope.
 func (c *Client) record(ctx context.Context, info types.MessageInfo, msg *waE2E.Message, once bool) outcome {
+	return c.recordWith(ctx, c.st, info, msg, once)
+}
+
+func (c *Client) recordWith(ctx context.Context, st *store.Store, info types.MessageInfo, msg *waE2E.Message, once bool) outcome {
 	chatJID := info.Chat.ToNonAD().String()
 	if msg == nil || isNotAConversation(chatJID) {
 		return ignored
 	}
-	_ = c.st.ResolveGap(ctx, chatJID, info.ID)
+	_ = st.ResolveGap(ctx, chatJID, info.ID)
 	sender := ""
 	if !info.Sender.IsEmpty() {
 		sender = info.Sender.ToNonAD().String()
@@ -279,9 +361,9 @@ func (c *Client) record(ctx context.Context, info types.MessageInfo, msg *waE2E.
 		case waE2E.ProtocolMessage_REVOKE:
 			// Both addresses need tombstones even if the original is still in flight.
 			id := pm.GetKey().GetID()
-			c.deleteMessage(ctx, chatJID, id, info.Timestamp)
-			if other, _ := c.st.LinkedChat(ctx, chatJID); other != "" {
-				c.deleteMessage(ctx, other, id, info.Timestamp)
+			c.deleteMessageWith(ctx, st, chatJID, id, info.Timestamp)
+			if other, _ := st.LinkedChat(ctx, chatJID); other != "" {
+				c.deleteMessageWith(ctx, st, other, id, info.Timestamp)
 			}
 			return changed
 		case waE2E.ProtocolMessage_MESSAGE_EDIT:
@@ -293,11 +375,11 @@ func (c *Client) record(ctx context.Context, info types.MessageInfo, msg *waE2E.
 			if !info.SenderAlt.IsEmpty() {
 				alt = info.SenderAlt.ToNonAD().String()
 			}
-			target := c.st.TargetChat(ctx, chatJID, pm.GetKey().GetID())
+			target := st.TargetChat(ctx, chatJID, pm.GetKey().GetID())
 			if target != chatJID && sender == chatJID {
 				alt = target
 			}
-			_ = c.st.ApplyEdit(ctx, store.Edit{
+			_ = st.ApplyEdit(ctx, store.Edit{
 				ChatJID:      target,
 				ID:           pm.GetKey().GetID(),
 				SenderJID:    sender,
@@ -317,34 +399,29 @@ func (c *Client) record(ctx context.Context, info types.MessageInfo, msg *waE2E.
 	}
 
 	if r := msg.GetReactionMessage(); r != nil {
-		if r.GetKey().GetID() == "" {
+		return c.applyReaction(ctx, st, info, chatJID, sender, r.GetKey(), r)
+	}
+	if enc := msg.GetEncReactionMessage(); enc != nil {
+		if c.decryptReaction == nil {
 			return ignored
 		}
-		target := c.st.TargetChat(ctx, chatJID, r.GetKey().GetID())
-		if info.IsFromMe {
-			// Match the account JID used by attached history reactions, even
-			// when a live update comes from this account's LID.
-			if own := c.ownJID(); !own.IsEmpty() {
-				sender = own.String()
-			}
-		} else if sender == chatJID {
-			sender = target
+		rx, err := c.decryptReaction(ctx, &events.Message{Info: info, Message: msg})
+		if err != nil || rx == nil {
+			return ignored
 		}
-		_ = c.st.SetReaction(ctx, store.StoredReaction{
-			Reaction: store.Reaction{Emoji: r.GetText(), SenderJID: sender, IsFromMe: info.IsFromMe},
-			ChatJID:  target,
-			TargetID: r.GetKey().GetID(),
-			At:       whenMS(r.GetSenderTimestampMS(), info.Timestamp),
-		})
-		return changed
+		targetKey := rx.GetKey()
+		if targetKey.GetID() == "" {
+			targetKey = enc.GetTargetMessageKey()
+		}
+		return c.applyReaction(ctx, st, info, chatJID, sender, targetKey, rx)
 	}
 
 	if msg.GetPollUpdateMessage() != nil {
-		return c.recordVote(ctx, info, msg, chatJID, sender)
+		return c.recordVoteWith(ctx, st, info, msg, chatJID, sender)
 	}
 	if add := msg.GetPollAddOptionMessage(); add != nil {
 		if id := add.GetPollCreationMessageKey().GetID(); id != "" {
-			_ = c.st.AddPollOption(ctx, c.st.TargetChat(ctx, chatJID, id), id, add.GetAddOption().GetOptionName())
+			_ = st.AddPollOption(ctx, st.TargetChat(ctx, chatJID, id), id, add.GetAddOption().GetOptionName())
 			return changed
 		}
 		return ignored
@@ -371,8 +448,9 @@ func (c *Client) record(ctx context.Context, info types.MessageInfo, msg *waE2E.
 			MsgType:   messageType(msg),
 			QuotedID:  ci.GetStanzaID(),
 		},
-		MentionJIDs: mentionsOf(ci),
-		PollOptions: pollOptions(msg),
+		QuotedFallback: quotedFallbackText(ci),
+		MentionJIDs:    mentionsOf(ci),
+		PollOptions:    pollOptions(msg),
 	}
 	if viewOnceMedia(msg, once) {
 		// Recorded as sent, without what would let it be opened again.
@@ -381,10 +459,90 @@ func (c *Client) record(ctx context.Context, info types.MessageInfo, msg *waE2E.
 	} else {
 		fillMedia(&sm, msg)
 	}
-	if err := c.st.UpsertMessage(ctx, sm); err != nil {
+	if err := st.UpsertMessage(ctx, sm); err != nil {
 		return ignored
 	}
 	return stored
+}
+
+func (c *Client) applyReaction(ctx context.Context, st *store.Store, info types.MessageInfo, chatJID, sender string, targetKey *waCommon.MessageKey, r *waE2E.ReactionMessage) outcome {
+	if r == nil || targetKey.GetID() == "" {
+		return ignored
+	}
+	target := st.TargetChat(ctx, chatJID, targetKey.GetID())
+	if info.IsFromMe {
+		// Match the account JID used by attached history reactions, even
+		// when a live update comes from this account's LID.
+		if own := c.ownJID(); !own.IsEmpty() {
+			sender = own.String()
+		}
+	} else if sender == chatJID {
+		sender = target
+	}
+	_ = st.SetReaction(ctx, store.StoredReaction{
+		Reaction: store.Reaction{Emoji: r.GetText(), SenderJID: sender, IsFromMe: info.IsFromMe},
+		ChatJID:  target,
+		TargetID: targetKey.GetID(),
+		At:       whenMS(r.GetSenderTimestampMS(), info.Timestamp),
+	})
+	return changed
+}
+
+func quotedFallbackText(ci *waE2E.ContextInfo) string {
+	if ci == nil || ci.GetQuotedMessage() == nil {
+		return ""
+	}
+	qm, qOnce := peel(ci.GetQuotedMessage())
+	qText := ""
+	if viewOnceMedia(qm, qOnce) {
+		qText = viewOnceText(qm)
+	} else {
+		qText = ExtractText(qm)
+	}
+	return truncateRunes(qText, 250)
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i] + "…"
+		}
+		count++
+	}
+	return s
+}
+
+func normalizeJID(raw string) types.JID {
+	if raw == "" {
+		return types.EmptyJID
+	}
+	jid, err := types.ParseJID(raw)
+	if err != nil || jid.IsEmpty() || jid.User == "" {
+		return types.EmptyJID
+	}
+	jid = jid.ToNonAD()
+	if jid.Server == types.LegacyUserServer {
+		jid.Server = types.DefaultUserServer
+	}
+	return jid
+}
+
+func jidString(jid types.JID) string {
+	if jid.IsEmpty() {
+		return ""
+	}
+	return jid.String()
+}
+
+func nonZeroUnixTime(t time.Time) time.Time {
+	if t.IsZero() {
+		return time.Unix(0, 0)
+	}
+	return t
 }
 
 // recordVote applies a poll vote to its poll.
@@ -394,6 +552,10 @@ func (c *Client) record(ctx context.Context, info types.MessageInfo, msg *waE2E.
 // this device never saw cannot be read and is dropped. Either way a vote is
 // never a message of its own.
 func (c *Client) recordVote(ctx context.Context, info types.MessageInfo, msg *waE2E.Message, chatJID, sender string) outcome {
+	return c.recordVoteWith(ctx, c.st, info, msg, chatJID, sender)
+}
+
+func (c *Client) recordVoteWith(ctx context.Context, st *store.Store, info types.MessageInfo, msg *waE2E.Message, chatJID, sender string) outcome {
 	pu := msg.GetPollUpdateMessage()
 	pollID := pu.GetPollCreationMessageKey().GetID()
 	if pollID == "" || sender == "" || c.decryptVote == nil {
@@ -403,8 +565,8 @@ func (c *Client) recordVote(ctx context.Context, info types.MessageInfo, msg *wa
 	if err != nil {
 		return ignored
 	}
-	_ = c.st.SetPollVote(ctx, store.PollVote{
-		ChatJID:  c.st.TargetChat(ctx, chatJID, pollID),
+	_ = st.SetPollVote(ctx, store.PollVote{
+		ChatJID:  st.TargetChat(ctx, chatJID, pollID),
 		PollID:   pollID,
 		VoterJID: sender,
 		IsFromMe: info.IsFromMe,
@@ -417,6 +579,10 @@ func (c *Client) recordVote(ctx context.Context, info types.MessageInfo, msg *wa
 // recordHistoryVotes records the votes history sync delivers with a poll.
 // They come already decrypted, attached to the poll rather than as messages.
 func (c *Client) recordHistoryVotes(ctx context.Context, chat types.JID, wm *waWeb.WebMessageInfo, own types.JID) {
+	c.recordHistoryVotesWith(ctx, c.st, chat, wm, own)
+}
+
+func (c *Client) recordHistoryVotesWith(ctx context.Context, st *store.Store, chat types.JID, wm *waWeb.WebMessageInfo, own types.JID) {
 	pollID := wm.GetKey().GetID()
 	for _, pu := range wm.GetPollUpdates() {
 		k := pu.GetPollUpdateMessageKey()
@@ -428,7 +594,7 @@ func (c *Client) recordHistoryVotes(ctx context.Context, chat types.JID, wm *waW
 		if ms <= 0 {
 			ms = pu.GetServerTimestampMS()
 		}
-		_ = c.st.SetPollVote(ctx, store.PollVote{
+		_ = st.SetPollVote(ctx, store.PollVote{
 			ChatJID:  chat.String(),
 			PollID:   pollID,
 			VoterJID: voter,
@@ -465,10 +631,14 @@ func keySender(chat types.JID, fromMe bool, participant string, own types.JID) s
 // deleteMessage applies a deletion for everyone, including removing the
 // attachment if it was downloaded.
 func (c *Client) deleteMessage(ctx context.Context, chatJID, id string, at time.Time) {
+	c.deleteMessageWith(ctx, c.st, chatJID, id, at)
+}
+
+func (c *Client) deleteMessageWith(ctx context.Context, st *store.Store, chatJID, id string, at time.Time) {
 	if id == "" {
 		return
 	}
-	path, err := c.st.MarkDeleted(ctx, chatJID, id, at)
+	path, err := st.MarkDeleted(ctx, chatJID, id, at)
 	if err != nil || path == "" {
 		return
 	}
@@ -481,10 +651,14 @@ func (c *Client) deleteMessage(ctx context.Context, chatJID, id string, at time.
 
 // notePushName records the name a sender chose for themselves.
 func (c *Client) notePushName(ctx context.Context, info types.MessageInfo) {
+	c.notePushNameWith(ctx, c.st, info)
+}
+
+func (c *Client) notePushNameWith(ctx context.Context, st *store.Store, info types.MessageInfo) {
 	if info.IsFromMe || info.Sender.IsEmpty() || !usableName(info.PushName) {
 		return
 	}
-	_ = c.st.UpsertContact(ctx, store.Contact{
+	_ = st.UpsertContact(ctx, store.Contact{
 		JID:      info.Sender.ToNonAD().String(),
 		PushName: info.PushName,
 	})
@@ -503,7 +677,18 @@ func usableName(s string) bool {
 
 // ownJID is the linked account, or empty before pairing.
 func (c *Client) ownJID() types.JID {
-	if c.wm == nil || c.wm.Store.ID == nil {
+	c.mu.RLock()
+	initialized := c.initialized
+	paired := c.paired
+	own := c.own
+	c.mu.RUnlock()
+	if initialized {
+		if !paired || own.IsEmpty() {
+			return types.EmptyJID
+		}
+		return own.ToNonAD()
+	}
+	if c.wm == nil || c.wm.Store == nil || c.wm.Store.ID == nil {
 		return types.EmptyJID
 	}
 	return c.wm.Store.ID.ToNonAD()

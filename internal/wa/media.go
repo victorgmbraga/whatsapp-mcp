@@ -1,14 +1,23 @@
 package wa
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
 	"go.mau.fi/whatsmeow"
+)
+
+const (
+	maxDownloadBytes int64 = 512 << 20
+	downloadTimeout        = 5 * time.Minute
 )
 
 // mediaDownloadable adapts stored media metadata back into the shape whatsmeow
@@ -45,6 +54,20 @@ type Attachment struct {
 	MediaType string
 }
 
+func (c *Client) effectiveFileLimit() int64 {
+	if c.mediaCacheMax > 0 && c.mediaCacheMax < maxDownloadBytes {
+		return c.mediaCacheMax
+	}
+	return maxDownloadBytes
+}
+
+func (c *Client) downloadToFile(ctx context.Context, m *mediaDownloadable, f *os.File) error {
+	if c.downloadFile != nil {
+		return c.downloadFile(ctx, m, f)
+	}
+	return c.wm.DownloadToFile(ctx, m, f)
+}
+
 // DownloadMedia fetches and decrypts an attachment, caches it in the data
 // directory and says where.
 //
@@ -61,9 +84,16 @@ func (c *Client) DownloadMedia(ctx context.Context, chatJID, messageID string) (
 	att := Attachment{Filename: m.Filename, MediaType: m.MediaType}
 	if m.MediaPath != "" {
 		if _, err := os.Stat(m.MediaPath); err == nil {
+			now := time.Now()
+			_ = os.Chtimes(m.MediaPath, now, now)
 			att.Path = m.MediaPath // already downloaded
 			return att, nil
 		}
+	}
+
+	limit := c.effectiveFileLimit()
+	if m.FileLength > uint64(limit) {
+		return Attachment{}, fmt.Errorf("attachment exceeds the maximum download size")
 	}
 
 	var kind whatsmeow.MediaType
@@ -89,7 +119,10 @@ func (c *Client) DownloadMedia(ctx context.Context, chatJID, messageID string) (
 		return Attachment{}, fmt.Errorf("cannot open attachment cache")
 	}
 	defer os.Remove(tmp.Name())
-	err = c.wm.DownloadToFile(ctx, &mediaDownloadable{
+
+	dlCtx, cancel := context.WithTimeout(ctx, downloadTimeout)
+	defer cancel()
+	err = c.downloadToFile(dlCtx, &mediaDownloadable{
 		directPath: directPath(m.MediaURL),
 		mediaKey:   m.MediaKey,
 		fileSHA:    m.FileSHA256,
@@ -100,6 +133,10 @@ func (c *Client) DownloadMedia(ctx context.Context, chatJID, messageID string) (
 	closeErr := tmp.Close()
 	if err != nil || closeErr != nil {
 		return Attachment{}, fmt.Errorf("could not download or verify attachment")
+	}
+	info, err := os.Stat(tmp.Name())
+	if err != nil || info.Size() > limit {
+		return Attachment{}, fmt.Errorf("attachment exceeds the maximum download size")
 	}
 	return c.publishAttachment(ctx, chatJID, messageID, tmp.Name(), att)
 }
@@ -115,6 +152,8 @@ func (c *Client) publishAttachment(ctx context.Context, chatJID, messageID, tmp 
 	}
 	if m.MediaPath != "" {
 		if _, err := os.Stat(m.MediaPath); err == nil {
+			now := time.Now()
+			_ = os.Chtimes(m.MediaPath, now, now)
 			att.Path = m.MediaPath
 			return att, nil
 		}
@@ -127,7 +166,91 @@ func (c *Client) publishAttachment(ctx context.Context, chatJID, messageID, tmp 
 		_ = os.Remove(att.Path)
 		return Attachment{}, fmt.Errorf("attachment is no longer available")
 	}
+	if c.mediaCacheMax > 0 {
+		c.evictMediaCache(ctx, att.Path)
+	}
 	return att, nil
+}
+
+type cacheEntry struct {
+	path    string
+	size    int64
+	modTime time.Time
+}
+
+// evictMediaCache enforces mediaCacheMax by removing the least-recently-used
+// cached files (other than keepPath) and clearing their store paths. Caller must
+// hold c.publishMedia.
+func (c *Client) evictMediaCache(ctx context.Context, keepPath string) {
+	mediaDir := filepath.Join(c.dataDir, "media")
+	keepClean := filepath.Clean(keepPath)
+	var total int64
+	var entries []cacheEntry
+	_ = filepath.WalkDir(mediaDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !d.Type().IsRegular() {
+			return nil
+		}
+		if strings.HasPrefix(d.Name(), ".download-") {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		total += info.Size()
+		if filepath.Clean(path) == keepClean {
+			return nil
+		}
+		entries = append(entries, cacheEntry{
+			path:    path,
+			size:    info.Size(),
+			modTime: info.ModTime(),
+		})
+		return nil
+	})
+	if total <= c.mediaCacheMax {
+		return
+	}
+	slices.SortFunc(entries, func(a, b cacheEntry) int {
+		if c := a.modTime.Compare(b.modTime); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.path, b.path)
+	})
+	for _, e := range entries {
+		if total <= c.mediaCacheMax {
+			break
+		}
+		if err := os.Remove(e.path); err == nil || os.IsNotExist(err) {
+			total -= e.size
+			_ = c.st.ClearMediaPath(ctx, e.path)
+		}
+	}
+}
+
+// cleanOrphanDownloads removes temporary .download-* files left behind by an
+// interrupted download.
+func cleanOrphanDownloads(dataDir string) error {
+	mediaDir := filepath.Join(dataDir, "media")
+	if _, err := os.Stat(mediaDir); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	return filepath.WalkDir(mediaDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if !d.IsDir() && d.Type().IsRegular() && strings.HasPrefix(d.Name(), ".download-") {
+			if rmErr := os.Remove(path); rmErr != nil && !os.IsNotExist(rmErr) {
+				return rmErr
+			}
+		}
+		return nil
+	})
 }
 
 // directPath gives whatsmeow the part of a media address it downloads from.
