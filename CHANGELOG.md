@@ -8,6 +8,10 @@
 
 ## Unreleased
 
+- The pairing QR code is now drawn without a separate library. It encodes
+  the same content as before. If it cannot be drawn, the raw code is still
+  printed, with instructions to paste it into any QR generator.
+
 ---
 
 ## 1.4.0

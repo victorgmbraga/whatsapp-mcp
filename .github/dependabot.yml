@@ -1,0 +1,30 @@
+# Small, regular updates instead of a large one every few months.
+#
+# Each merge that changes go.mod or go.sum is released by release.yml, so the
+# Go updates come as one grouped pull request a week, not one per module.
+# whatsmeow has no tagged versions. Update it by hand, reading the diff
+# between the two commits, as AGENTS.md describes.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    # A version this new has had little time to be noticed if it is bad.
+    cooldown:
+      default-days: 7
+    groups:
+      go:
+        patterns: ["*"]
+    ignore:
+      - dependency-name: go.mau.fi/whatsmeow
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]

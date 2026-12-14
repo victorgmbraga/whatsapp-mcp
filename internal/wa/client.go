@@ -12,7 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mdp/qrterminal/v3"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waCompanionReg"
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -198,7 +197,9 @@ func (c *Client) waitForPairing(ctx context.Context, qrChan <-chan whatsmeow.QRC
 			fmt.Fprintln(c.out, "\nScan this with WhatsApp on your phone.")
 			fmt.Fprintln(c.out, "Settings, then Linked Devices, then Link a Device.")
 			fmt.Fprintf(c.out, "\nQR-CODE: %s\n\n", evt.Code)
-			qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, c.out)
+			if err := writeQR(c.out, evt.Code); err != nil {
+				fmt.Fprintf(c.out, "Could not draw the QR code (%v). Paste the QR-CODE line above into any QR generator.\n", err)
+			}
 		case "success":
 			// Pairing is not finished when the code is accepted. WhatsApp
 			// completes the handshake over the live connection immediately

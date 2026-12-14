@@ -4,18 +4,31 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Vulnerabilities are published after code merges. A weekly run catches a
+  # newly disclosed one in a dependency nobody touched.
+  schedule:
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
+# CI only reads. Writing belongs to the release workflow.
+permissions:
+  contents: read
 
 jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      # Actions are pinned to a commit, because a tag can be moved to other
+      # code. Dependabot updates the hash and the version comment together.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
       - run: go build ./...
@@ -27,3 +40,7 @@ jobs:
         run: go mod tidy -diff
       - name: install script parses
         run: bash -n deploy/install.sh
+      # Fails only on vulnerabilities the code can reach. Pinned, and bumped
+      # by hand, so a new govulncheck cannot change the verdict unannounced.
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
