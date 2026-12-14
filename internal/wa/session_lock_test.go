@@ -17,8 +17,8 @@ func TestSessionSurvivesBriefWriteLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer c.Disconnect()
 	ctr := c.wm.Store.Container.(*sqlstore.Container)
-	defer ctr.Close()
 	db, err := sql.Open("sqlite", filepath.Join(dir, "session.db"))
 	if err != nil {
 		t.Fatal(err)
