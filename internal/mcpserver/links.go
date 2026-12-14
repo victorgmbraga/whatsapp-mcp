@@ -63,6 +63,8 @@ func (l *mediaLinks) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer file.Close()
+	now := time.Now()
+	_ = os.Chtimes(m.MediaPath, now, now)
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
