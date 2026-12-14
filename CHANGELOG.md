@@ -2,11 +2,17 @@
 
 | Component | Version | Last Updated |
 |-----------|---------|--------------|
-| whatsapp-mcp | 1.4.0 | 2026-12-14 |
+| whatsapp-mcp | 1.5.0 | 2026-12-14 |
 
 ---
 
 ## Unreleased
+
+---
+
+## 1.5.0
+
+Released 2026-12-14.
 
 - The pairing QR code is now drawn without a separate library. It encodes
   the same content as before. If it cannot be drawn, the raw code is still
