@@ -2,11 +2,17 @@
 
 | Component | Version | Last Updated |
 |-----------|---------|--------------|
-| whatsapp-mcp | 1.1.0 | 2026-12-11 |
+| whatsapp-mcp | 1.2.0 | 2026-12-14 |
 
 ---
 
 ## Unreleased
+
+---
+
+## 1.2.0
+
+Released 2026-12-14.
 
 - Read and search both addresses of a conversation when WhatsApp confirms
   the link. See import limits, unresolved gaps and message and page totals.
